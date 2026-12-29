@@ -8,12 +8,20 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
 	"github.com/Doupq/WebCollector/internal/fetcher"
 )
+
+func newTestCollector(config Config) *Collector {
+	config.HTTPClient = &http.Client{Timeout: config.PageTimeout}
+	config.Download.HTTPClient = &http.Client{Timeout: config.Download.Timeout}
+	return New(config)
+}
 
 func TestCollectParsesPageAndDownloadsImagesAndAudio(t *testing.T) {
 	mux := http.NewServeMux()
@@ -37,7 +45,7 @@ func TestCollectParsesPageAndDownloadsImagesAndAudio(t *testing.T) {
 	defer server.Close()
 
 	outputDir := filepath.Join(t.TempDir(), "collection")
-	c := New(Config{
+	c := newTestCollector(Config{
 		PageTimeout: time.Second,
 		MaxPageBytes: 1 << 20,
 		Download: fetcher.Config{Timeout: time.Second},
@@ -89,7 +97,7 @@ func TestCollectParsesPageAndDownloadsImagesAndAudio(t *testing.T) {
 }
 
 func TestCollectRejectsInvalidRequest(t *testing.T) {
-	c := New(Config{})
+	c := newTestCollector(Config{})
 	tests := []struct {
 		name string
 		request CollectRequest
@@ -135,7 +143,7 @@ func TestCollectReportsPageHTTPError(t *testing.T) {
 	server := httptest.NewServer(http.NotFoundHandler())
 	defer server.Close()
 
-	_, err := New(Config{}).Collect(context.Background(), CollectRequest{
+	_, err := newTestCollector(Config{}).Collect(context.Background(), CollectRequest{
 		URL: server.URL,
 		OutputDir: t.TempDir(),
 	})
@@ -167,7 +175,7 @@ func TestCollectRecordsSuccessfulRedirect(t *testing.T) {
 	server := httptest.NewServer(mux)
 	defer server.Close()
 
-	result, err := New(Config{}).Collect(context.Background(), CollectRequest{
+	result, err := newTestCollector(Config{}).Collect(context.Background(), CollectRequest{
 		URL: server.URL + "/start", OutputDir: filepath.Join(t.TempDir(), "output"),
 	})
 	if err != nil {
@@ -190,7 +198,7 @@ func TestCollectReportsTooManyRedirects(t *testing.T) {
 	}))
 	defer server.Close()
 
-	_, err := New(Config{}).Collect(context.Background(), CollectRequest{
+	_, err := newTestCollector(Config{}).Collect(context.Background(), CollectRequest{
 		URL: server.URL + "/redirect/1", OutputDir: filepath.Join(t.TempDir(), "output"),
 	})
 	var pageErr *PageCollectionError
@@ -210,7 +218,7 @@ func TestCollectReportsPageTimeout(t *testing.T) {
 	}))
 	defer server.Close()
 
-	_, err := New(Config{PageTimeout: 25 * time.Millisecond}).Collect(context.Background(), CollectRequest{
+	_, err := newTestCollector(Config{PageTimeout: 25 * time.Millisecond}).Collect(context.Background(), CollectRequest{
 		URL: server.URL, OutputDir: filepath.Join(t.TempDir(), "output"),
 	})
 	var pageErr *PageCollectionError
@@ -232,7 +240,7 @@ func TestCollectReportsPageCancellation(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, err := New(Config{}).Collect(ctx, CollectRequest{
+	_, err := newTestCollector(Config{}).Collect(ctx, CollectRequest{
 		URL: server.URL, OutputDir: filepath.Join(t.TempDir(), "output"),
 	})
 	var pageErr *PageCollectionError
@@ -252,7 +260,7 @@ func TestCollectEnforcesPageSizeLimit(t *testing.T) {
 	}))
 	defer server.Close()
 
-	_, err := New(Config{MaxPageBytes: 16}).Collect(context.Background(), CollectRequest{
+	_, err := newTestCollector(Config{MaxPageBytes: 16}).Collect(context.Background(), CollectRequest{
 		URL: server.URL,
 		OutputDir: t.TempDir(),
 	})
@@ -260,3 +268,65 @@ func TestCollectEnforcesPageSizeLimit(t *testing.T) {
 		t.Fatalf("expected page size limit error, got %v", err)
 	}
 }
+
+func TestCollectRejectsResourceDirectoryJunctionOutsideOutput(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = io.WriteString(w, `<html><body><img src="/outside.png"></body></html>`)
+	}))
+	defer server.Close()
+
+	root := t.TempDir()
+	outputDir := filepath.Join(root, "collection")
+	outsideDir := filepath.Join(root, "outside")
+	imageDir := filepath.Join(outputDir, "images")
+	if err := os.MkdirAll(outputDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var linkErr error
+	if runtime.GOOS == "windows" {
+		linkErr = exec.Command("cmd.exe", "/c", "mklink", "/J", imageDir, outsideDir).Run()
+	} else {
+		linkErr = os.Symlink(outsideDir, imageDir)
+	}
+	if linkErr != nil {
+		t.Skipf("cannot create directory link for this test: %v", linkErr)
+	}
+
+	_, err := newTestCollector(Config{}).Collect(context.Background(), CollectRequest{
+		URL: server.URL, OutputDir: outputDir,
+	})
+	if !errors.Is(err, ErrUnsafeOutputPath) {
+		t.Fatalf("expected redirected resource directory to be rejected, got %v", err)
+	}
+	entries, readErr := os.ReadDir(outsideDir)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("collection wrote files through the directory link: %#v", entries)
+	}
+}
+
+func TestSecureCollectorRejectsPrivateNetworkTargets(t *testing.T) {
+	for _, rawURL := range []string{
+		"http://127.0.0.1/private",
+		"http://10.0.0.1/",
+		"http://192.168.1.1/",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://[::1]/",
+		"http://[fc00::1]/",
+	} {
+		_, err := New(Config{}).Collect(context.Background(), CollectRequest{
+			URL: rawURL, OutputDir: filepath.Join(t.TempDir(), "output"),
+		})
+		var pageErr *PageCollectionError
+		if !errors.As(err, &pageErr) || pageErr.Diagnostics.ErrorKind != "invalid_url" {
+			t.Errorf("expected private target %q to be rejected as invalid URL, got %v", rawURL, err)
+		}
+	}
+}
+

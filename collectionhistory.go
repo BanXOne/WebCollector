@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -39,6 +40,12 @@ func (s *CollectionService) loadTaskHistory() {
 	}
 	var entries []CollectionTaskInfo
 	if err := json.Unmarshal(data, &entries); err != nil {
+		// Preserve a damaged history file before any later task save can replace it.
+		backupPath := s.historyPath + ".corrupt-" + time.Now().UTC().Format("20060102T150405.000000000Z")
+		if renameErr := os.Rename(s.historyPath, backupPath); renameErr != nil {
+			// If preservation fails, disable persistence rather than overwrite the only copy.
+			s.historyPath = ""
+		}
 		return
 	}
 
@@ -57,7 +64,9 @@ func (s *CollectionService) loadTaskHistory() {
 
 	s.tasksMu.Lock()
 	s.trimTaskHistoryLocked()
-	_ = s.persistTaskHistoryLocked()
+	if err := s.persistTaskHistoryLocked(); err != nil {
+		log.Printf("WebCollector: persist recovered collection history: %v", err)
+	}
 	s.tasksMu.Unlock()
 }
 

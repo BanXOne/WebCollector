@@ -28,6 +28,7 @@ const downloadProgress = ref({ total: 0, completed: 0, succeeded: 0, failed: 0, 
 const resourceEvents = ref<Record<string, { type: string; url: string; status: string }>>({})
 const latestMessage = ref('等待开始采集')
 let stopProgressListener: (() => void) | undefined
+let taskSelectionVersion = 0
 
 const isBusy = computed(() => taskStatus.value === 'queued' || taskStatus.value === 'running')
 const downloadStageDone = computed(() =>
@@ -103,6 +104,9 @@ function applyTaskInfo(info: CollectionTaskInfo | null) {
 async function refreshTask(id = taskID.value) {
   if (!id) return
   const info = await CollectionService.GetCollectionTask(id)
+  // A history selection may change while the backend request is in flight.
+  // Never let a stale response overwrite the currently selected task.
+  if (taskID.value !== id || !info || info.id !== id) return
   applyTaskInfo(info)
 }
 
@@ -116,6 +120,14 @@ async function loadTaskHistory() {
 }
 
 function showHistoryTask(info: CollectionTaskInfo) {
+  taskSelectionVersion++
+  // Clear all task-specific state before applying a historical snapshot.
+  result.value = null
+  resourceEvents.value = {}
+  taskError.value = ''
+  pageDiagnostics.value = null
+  isCancelling.value = false
+  latestMessage.value = '正在载入历史任务'
   taskID.value = info.id
   applyTaskInfo(info)
   pageFetchDone.value = Boolean(info.result || info.pageDiagnostics)
@@ -129,6 +141,15 @@ function showHistoryTask(info: CollectionTaskInfo) {
       failed: downloads.failed,
       canceled: downloads.canceled,
       skipped: downloads.skipped,
+    }
+    // Rebuild the per-resource view from persisted download items.
+    for (const item of downloads.items ?? []) {
+      const key = item.resource.type + ':' + item.resource.url
+      resourceEvents.value[key] = {
+        type: item.resource.type,
+        url: item.resource.url,
+        status: item.status,
+      }
     }
   } else {
     downloadProgress.value = { total: 0, completed: 0, succeeded: 0, failed: 0, canceled: 0, skipped: 0 }
@@ -156,9 +177,10 @@ async function deleteHistoryTask(id: string) {
     await CollectionService.DeleteCollectionTask(id)
     if (taskID.value === id) {
       taskID.value = ''
+      resetProgress()
       taskStatus.value = 'idle'
-      result.value = null
-      pageDiagnostics.value = null
+      isCancelling.value = false
+      latestMessage.value = '已删除当前任务记录'
     }
     await loadTaskHistory()
   } catch (error) {
@@ -169,6 +191,13 @@ async function deleteHistoryTask(id: string) {
 async function clearTaskHistory() {
   try {
     await CollectionService.ClearCollectionHistory()
+    if (!isBusy.value) {
+      taskID.value = ''
+      resetProgress()
+      taskStatus.value = 'idle'
+      isCancelling.value = false
+      latestMessage.value = '历史记录已清空'
+    }
     await loadTaskHistory()
   } catch (error) {
     historyError.value = error instanceof Error ? error.message : String(error)
@@ -202,7 +231,12 @@ function handleProgress(event: CollectionProgressEvent) {
 
   if (event.taskStatus) {
     taskStatus.value = event.taskStatus as TaskStatus
-    if (['completed', 'failed', 'canceled'].includes(event.taskStatus)) void refreshTask().then(loadTaskHistory)
+    if (['completed', 'failed', 'canceled'].includes(event.taskStatus)) {
+      const completedTaskID = event.taskId
+      void refreshTask(completedTaskID).then(() => {
+        if (taskID.value === completedTaskID) return loadTaskHistory()
+      })
+    }
   }
 }
 
@@ -223,15 +257,22 @@ async function startCollection() {
   resetProgress()
   taskStatus.value = 'queued'
   isCancelling.value = false
+  const startSelectionVersion = taskSelectionVersion
   try {
     const info = await CollectionService.StartCollection(value, outputRoot.value.trim())
     if (!info) throw new Error('后端没有返回采集任务。')
+    // Do not steal focus from a history task selected while start was pending.
+    if (taskSelectionVersion !== startSelectionVersion) {
+      await loadTaskHistory()
+      return
+    }
     taskID.value = info.id
     applyTaskInfo(info)
     // Reconcile once the task ID is known in case the worker finished quickly.
     await refreshTask(info.id)
     await loadTaskHistory()
   } catch (error) {
+    if (taskSelectionVersion !== startSelectionVersion) return
     taskStatus.value = 'failed'
     taskError.value = error instanceof Error ? error.message : String(error)
   }

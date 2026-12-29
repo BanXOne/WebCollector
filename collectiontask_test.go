@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -11,11 +12,12 @@ import (
 	"time"
 
 	"github.com/Doupq/WebCollector/internal/collector"
+	"github.com/Doupq/WebCollector/internal/exporter"
 	"github.com/Doupq/WebCollector/internal/fetcher"
 )
 
 func newTaskTestService() *CollectionService {
-	return newCollectionService(collector.Config{
+	return newTestCollectionService(collector.Config{
 		Download: fetcher.Config{},
 		Batch:    fetcher.BatchConfig{Retries: -1},
 	})
@@ -40,6 +42,27 @@ func waitForTaskStatus(t *testing.T, service *CollectionService, taskID string, 
 	}
 	t.Fatalf("task status = %q, want %q", info.Status, want)
 	return nil
+}
+
+
+func assertNoPublishedCollectionOutput(t *testing.T, outputRoot string) {
+	t.Helper()
+	entries, err := os.ReadDir(outputRoot)
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatalf("ReadDir(outputRoot) error = %v", err)
+	}
+	for _, entry := range entries {
+		if entry.Name() != collectionTempDirectoryName || !entry.IsDir() {
+			t.Fatalf("unexpected output after canceled collection: %v", entries)
+		}
+		tempEntries, readErr := os.ReadDir(filepath.Join(outputRoot, collectionTempDirectoryName))
+		if readErr != nil {
+			t.Fatalf("ReadDir(collection temp directory) error = %v", readErr)
+		}
+		if len(tempEntries) != 0 {
+			t.Fatalf("canceled collection left staging data behind: %v", tempEntries)
+		}
+	}
 }
 
 func TestStartCollectionCompletesAndReturnsBundle(t *testing.T) {
@@ -128,13 +151,7 @@ func TestCancelCollectionStopsInFlightRequestAndCleansOutput(t *testing.T) {
 		canceled.PageDiagnostics.Stage != "page_fetch" {
 		t.Errorf("canceled task should retain page diagnostics: %#v", canceled.PageDiagnostics)
 	}
-	entries, err := os.ReadDir(outputRoot)
-	if err != nil && !os.IsNotExist(err) {
-		t.Fatalf("ReadDir(outputRoot) error = %v", err)
-	}
-	if len(entries) != 0 {
-		t.Errorf("canceled collection left output behind: %v", entries)
-	}
+	assertNoPublishedCollectionOutput(t, outputRoot)
 }
 
 func TestCollectionTaskReportsFailureAndUnknownTask(t *testing.T) {
@@ -171,7 +188,7 @@ func TestCollectionTaskReportsPageTimeoutDiagnostics(t *testing.T) {
 	}))
 	defer server.Close()
 
-	service := newCollectionService(collector.Config{
+	service := newTestCollectionService(collector.Config{
 		PageTimeout: 25 * time.Millisecond,
 		Download:    fetcher.Config{},
 		Batch:       fetcher.BatchConfig{Retries: -1},
@@ -232,6 +249,59 @@ func TestCollectionTaskHistoryPersistsAndRestores(t *testing.T) {
 	}
 }
 
+func TestCollectionTaskHistoryCorruptionIsPreserved(t *testing.T) {
+	historyPath := filepath.Join(t.TempDir(), "history.json")
+	corruptData := []byte("{invalid json")
+	if err := os.WriteFile(historyPath, corruptData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	service := newTaskTestService()
+	service.tasks = make(map[string]*collectionTask)
+	service.historyPath = historyPath
+	service.loadTaskHistory()
+
+	backups, err := filepath.Glob(historyPath + ".corrupt-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(backups) != 1 {
+		t.Fatalf("expected damaged history backup, found %d", len(backups))
+	}
+	backupData, err := os.ReadFile(backups[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(backupData) != string(corruptData) {
+		t.Fatalf("damaged history backup changed: %q", backupData)
+	}
+
+	service.tasks["new-task"] = &collectionTask{info: CollectionTaskInfo{
+		ID: "new-task", URL: "https://example.com", Status: CollectionTaskCompleted, CreatedAt: time.Now(),
+	}}
+	service.tasksMu.Lock()
+	err = service.persistTaskHistoryLocked()
+	service.tasksMu.Unlock()
+	if err != nil {
+		t.Fatalf("persistTaskHistoryLocked() error = %v", err)
+	}
+	persisted, err := os.ReadFile(historyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var entries []CollectionTaskInfo
+	if err := json.Unmarshal(persisted, &entries); err != nil {
+		t.Fatalf("new history is invalid JSON: %v", err)
+	}
+	if len(entries) != 1 || entries[0].ID != "new-task" {
+		t.Fatalf("unexpected replacement history: %#v", entries)
+	}
+	backupData, err = os.ReadFile(backups[0])
+	if err != nil || string(backupData) != string(corruptData) {
+		t.Fatalf("original damaged history backup was not preserved: data=%q err=%v", backupData, err)
+	}
+}
+
 func TestCollectionTaskHistoryMarksInterruptedTasksFailed(t *testing.T) {
 	historyPath := filepath.Join(t.TempDir(), "history.json")
 	created := time.Now().Add(-time.Minute)
@@ -279,5 +349,101 @@ func TestDeleteAndClearCollectionHistory(t *testing.T) {
 	}
 	if len(entries) != 1 || entries[0].ID != "active" {
 		t.Fatalf("clear should preserve active tasks only, got %#v", entries)
+	}
+}
+
+func TestCancelCollectionDuringBundleExportRemovesPublishedFiles(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = io.WriteString(w, "<html><head><title>导出取消</title></head><body>正文</body></html>")
+	}))
+	defer server.Close()
+
+	service := newTaskTestService()
+	bundleSaved := make(chan struct{})
+	allowReturn := make(chan struct{})
+	service.saveBundle = func(result *collector.CollectResult) error {
+		if err := exporter.SaveBundle(result); err != nil {
+			return err
+		}
+		close(bundleSaved)
+		<-allowReturn
+		return nil
+	}
+
+	outputRoot := filepath.Join(t.TempDir(), "output")
+	started, err := service.StartCollection(server.URL, outputRoot)
+	if err != nil {
+		t.Fatalf("StartCollection() error = %v", err)
+	}
+	select {
+	case <-bundleSaved:
+	case <-time.After(5 * time.Second):
+		t.Fatal("bundle export did not start")
+	}
+
+	if _, err := service.CancelCollectionTask(started.ID); err != nil {
+		t.Fatalf("CancelCollectionTask() error = %v", err)
+	}
+	close(allowReturn)
+
+	canceled := waitForTaskStatus(t, service, started.ID, CollectionTaskCanceled)
+	if canceled.Result != nil {
+		t.Fatalf("canceled task unexpectedly retained a result: %#v", canceled.Result)
+	}
+	assertNoPublishedCollectionOutput(t, outputRoot)
+}
+
+
+
+func TestStartCollectionDoesNotLaunchWhenInitialHistoryPersistenceFails(t *testing.T) {
+	service := newTaskTestService()
+	// Isolate this test from task history belonging to the user's real app.
+	service.tasks = make(map[string]*collectionTask)
+	historyDirectory := filepath.Join(t.TempDir(), "history.json")
+	if err := os.Mkdir(historyDirectory, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	service.historyPath = historyDirectory
+
+	if _, err := service.StartCollection("https://example.com/", t.TempDir()); err == nil {
+		t.Fatal("StartCollection() should report initial history persistence failure")
+	}
+	service.tasksMu.RLock()
+	taskCount := len(service.tasks)
+	service.tasksMu.RUnlock()
+	if taskCount != 0 {
+		t.Fatalf("failed start should not retain an unpersisted task, got %d tasks", taskCount)
+	}
+}
+
+
+func TestRepeatedCancelRequestsRemainIdempotent(t *testing.T) {
+	requestStarted := make(chan struct{}, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		requestStarted <- struct{}{}
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+
+	service := newTaskTestService()
+	started, err := service.StartCollection(server.URL, filepath.Join(t.TempDir(), "output"))
+	if err != nil {
+		t.Fatalf("StartCollection() error = %v", err)
+	}
+	select {
+	case <-requestStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("page request did not start")
+	}
+
+	for attempt := 0; attempt < 2; attempt++ {
+		if _, err := service.CancelCollectionTask(started.ID); err != nil {
+			t.Fatalf("CancelCollectionTask() attempt %d error = %v", attempt+1, err)
+		}
+	}
+	canceled := waitForTaskStatus(t, service, started.ID, CollectionTaskCanceled)
+	if canceled.Result != nil {
+		t.Fatalf("repeated cancellation unexpectedly retained a result: %#v", canceled.Result)
 	}
 }

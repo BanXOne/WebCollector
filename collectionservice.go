@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net/url"
 	"os"
 	"os/exec"
@@ -11,9 +12,12 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/Doupq/WebCollector/internal/collector"
 	"github.com/Doupq/WebCollector/internal/exporter"
+	"github.com/Doupq/WebCollector/internal/fetcher"
+	"github.com/Doupq/WebCollector/internal/publish"
 )
 
 // CollectionPage is the frontend-friendly subset of parsed webpage data.
@@ -29,11 +33,19 @@ type CollectionPage struct {
 
 // CollectionDownloadSummary contains aggregate resource download counts.
 type CollectionDownloadSummary struct {
-	Total     int `json:"total"`
-	Succeeded int `json:"succeeded"`
-	Failed    int `json:"failed"`
-	Canceled  int `json:"canceled"`
-	Skipped   int `json:"skipped"`
+	Total     int                      `json:"total"`
+	Succeeded int                      `json:"succeeded"`
+	Failed    int                      `json:"failed"`
+	Canceled  int                      `json:"canceled"`
+	Skipped   int                      `json:"skipped"`
+	Items     []CollectionDownloadItem `json:"items"`
+}
+
+// CollectionDownloadItem preserves each resource outcome in task history so
+// the frontend can reconstruct media status after restarting the application.
+type CollectionDownloadItem struct {
+	Resource fetcher.Resource     `json:"resource"`
+	Status   fetcher.BatchStatus `json:"status"`
 }
 
 // CollectionResponse is the desktop-facing result returned after a collection
@@ -50,6 +62,7 @@ type CollectionResponse struct {
 // CollectionService exposes the collection pipeline to the Wails frontend.
 type CollectionService struct {
 	collector       *collector.Collector
+	saveBundle      func(*collector.CollectResult) error
 	tasksMu         sync.RWMutex
 	tasks           map[string]*collectionTask
 	historyPath     string
@@ -59,12 +72,26 @@ type CollectionService struct {
 
 // NewCollectionService creates the desktop collection service with default settings.
 func NewCollectionService() *CollectionService {
-	return newCollectionService(collector.Config{})
+	service := newCollectionService(collector.Config{})
+	if outputRoot, err := service.GetDefaultOutputDir(); err == nil {
+		if err := cleanupStaleStagingDirectories(outputRoot, time.Now(), collectionStagingMaxAge); err != nil {
+			log.Printf("WebCollector: clean stale staging directories: %v", err)
+		}
+	}
+	return service
 }
+
+var errStagingCleanupFailed = errors.New("collection staging cleanup failed")
+
+const (
+	collectionTempDirectoryName = ".webcollector-temp"
+	collectionStagingMaxAge     = 24 * time.Hour
+)
 
 func newCollectionService(config collector.Config) *CollectionService {
 	service := &CollectionService{
 		collector:   collector.New(config),
+		saveBundle:  exporter.SaveBundle,
 		tasks:       make(map[string]*collectionTask),
 		historyPath: defaultCollectionHistoryPath(),
 	}
@@ -156,29 +183,58 @@ func (s *CollectionService) collectContext(ctx context.Context, pageURL, outputR
 		return nil, err
 	}
 
-	collectionDir, err := os.MkdirTemp(outputRoot, collectionFolderPrefix(pageURL)+"-*")
-	if err != nil {
-		return nil, fmt.Errorf("create collection directory: %w", err)
+	if err := cleanupStaleStagingDirectories(outputRoot, time.Now(), collectionStagingMaxAge); err != nil {
+		return nil, fmt.Errorf("clean stale collection staging directories: %w", err)
 	}
-	cleanup := func() { _ = os.RemoveAll(collectionDir) }
+	stagingRoot := filepath.Join(outputRoot, collectionTempDirectoryName)
+	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+		return nil, fmt.Errorf("create collection temporary directory: %w", err)
+	}
+	stagingDir, err := os.MkdirTemp(stagingRoot, "collection-"+collectionFolderPrefix(pageURL)+"-*.partial")
+	if err != nil {
+		return nil, fmt.Errorf("create collection staging directory: %w", err)
+	}
+	cleanup := func() error { return os.RemoveAll(stagingDir) }
+	failAndCleanup := func(cause error) error {
+		if cleanupErr := cleanup(); cleanupErr != nil {
+			return fmt.Errorf("%w: %w; cleanup partial output %q: %v", errStagingCleanupFailed, cause, stagingDir, cleanupErr)
+		}
+		return cause
+	}
 
 	result, err := s.collector.CollectWithProgress(ctx, collector.CollectRequest{
 		URL:       pageURL,
-		OutputDir: collectionDir,
+		OutputDir: stagingDir,
 	}, func(progress collector.ProgressEvent) {
+		// Refresh the staging directory heartbeat so another application
+		// instance's age-based startup cleanup cannot mistake active work for
+		// an abandoned .partial directory.
+		now := time.Now()
+		if touchErr := os.Chtimes(stagingDir, now, now); touchErr != nil {
+			log.Printf("WebCollector: refresh staging heartbeat %q: %v", stagingDir, touchErr)
+		}
 		s.emitProgress(ctx, pageURL, progress)
 	})
 	if err != nil {
-		cleanup()
-		return nil, err
+		return nil, failAndCleanup(err)
 	}
 	if err := ctx.Err(); err != nil {
-		cleanup()
-		return nil, err
+		return nil, failAndCleanup(err)
 	}
-	if err := exporter.SaveBundle(result); err != nil {
-		cleanup()
-		return nil, fmt.Errorf("save collection bundle: %w", err)
+	if err := s.saveBundle(result); err != nil {
+		return nil, failAndCleanup(fmt.Errorf("save collection bundle: %w", err))
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, failAndCleanup(err)
+	}
+
+	// Publish with an atomic no-replace rename. This avoids the check-then-rename
+	// race and preserves any destination created concurrently by another process.
+	collectionName := strings.TrimSuffix(filepath.Base(stagingDir), ".partial")
+	collectionName = strings.TrimPrefix(collectionName, "collection-")
+	collectionDir := filepath.Join(outputRoot, collectionName)
+	if err := publish.Directory(stagingDir, collectionDir); err != nil {
+		return nil, failAndCleanup(fmt.Errorf("publish collection directory: %w", err))
 	}
 
 	response := &CollectionResponse{
@@ -203,9 +259,65 @@ func (s *CollectionService) collectContext(ctx context.Context, pageURL, outputR
 			Failed:    result.Downloads.Failed,
 			Canceled:  result.Downloads.Canceled,
 			Skipped:   result.Downloads.Skipped,
+			Items:     make([]CollectionDownloadItem, 0, len(result.Downloads.Items)),
+		}
+		for _, item := range result.Downloads.Items {
+			response.Downloads.Items = append(response.Downloads.Items, CollectionDownloadItem{
+				Resource: item.Resource,
+				Status:   item.Status,
+			})
 		}
 	}
 	return response, nil
+}
+
+// cleanupStaleStagingDirectories removes only old, real directories created by
+// WebCollector under the dedicated temporary directory. Recent directories are
+// retained because another application instance may still be using them.
+func cleanupStaleStagingDirectories(outputRoot string, now time.Time, maxAge time.Duration) error {
+	if strings.TrimSpace(outputRoot) == "" {
+		return errors.New("output root is empty")
+	}
+	if maxAge <= 0 {
+		return errors.New("staging cleanup age must be positive")
+	}
+	stagingRoot := filepath.Join(outputRoot, collectionTempDirectoryName)
+	rootInfo, err := os.Lstat(stagingRoot)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("inspect collection temporary directory: %w", err)
+	}
+	if !rootInfo.IsDir() || rootInfo.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("collection temporary path is not a real directory: %q", stagingRoot)
+	}
+	entries, err := os.ReadDir(stagingRoot)
+	if err != nil {
+		return fmt.Errorf("read collection temporary directory: %w", err)
+	}
+	cutoff := now.Add(-maxAge)
+	for _, entry := range entries {
+		name := entry.Name()
+		if !entry.IsDir() || !strings.HasPrefix(name, "collection-") || !strings.HasSuffix(name, ".partial") {
+			continue
+		}
+		path := filepath.Join(stagingRoot, name)
+		info, err := os.Lstat(path)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return fmt.Errorf("inspect stale staging directory %q: %w", path, err)
+		}
+		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.ModTime().After(cutoff) {
+			continue
+		}
+		if err := os.RemoveAll(path); err != nil {
+			return fmt.Errorf("remove stale staging directory %q: %w", path, err)
+		}
+	}
+	return nil
 }
 
 func collectionFolderPrefix(rawURL string) string {
@@ -225,6 +337,14 @@ func collectionFolderPrefix(rawURL string) string {
 		}
 	}
 	prefix := strings.Trim(builder.String(), ".-")
+	if prefix == "" {
+		return "webpage"
+	}
+	// Keep the generated directory component comfortably below Windows limits.
+	const maxPrefixBytes = 80
+	if len(prefix) > maxPrefixBytes {
+		prefix = strings.TrimRight(prefix[:maxPrefixBytes], ".-")
+	}
 	if prefix == "" {
 		return "webpage"
 	}

@@ -14,6 +14,10 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
+
+	"github.com/Doupq/WebCollector/internal/netguard"
+	"github.com/Doupq/WebCollector/internal/publish"
 )
 
 const (
@@ -33,6 +37,9 @@ type Config struct {
 	Timeout   time.Duration
 	MaxBytes  int64
 	UserAgent string
+	// HTTPClient overrides the default public-network-only client. Callers
+	// supplying a custom client are responsible for equivalent SSRF protection.
+	HTTPClient *http.Client
 }
 
 // Downloader downloads HTTP(S) resources to a local directory.
@@ -40,6 +47,7 @@ type Downloader struct {
 	client    *http.Client
 	maxBytes  int64
 	userAgent string
+	secure    bool
 }
 
 // HTTPStatusError reports a non-success HTTP response.
@@ -100,10 +108,16 @@ func New(config Config) *Downloader {
 		userAgent = defaultAgent
 	}
 
+	client := config.HTTPClient
+	secure := client == nil
+	if client == nil {
+		client = netguard.NewHTTPClient(timeout)
+	}
 	return &Downloader{
-		client:    &http.Client{Timeout: timeout},
+		client:    client,
 		maxBytes:  maxBytes,
 		userAgent: userAgent,
+		secure:    secure,
 	}
 }
 
@@ -132,6 +146,11 @@ func (d *Downloader) download(ctx context.Context, rawURL string, destDir string
 	if err != nil || parsedURL.Host == "" ||
 		(parsedURL.Scheme != "http" && parsedURL.Scheme != "https") {
 		return nil, fmt.Errorf("%w: %q", ErrInvalidURL, rawURL)
+	}
+	if d.secure {
+		if err := netguard.ValidateURL(ctx, parsedURL.String()); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrInvalidURL, err)
+		}
 	}
 	if strings.TrimSpace(destDir) == "" {
 		return nil, errors.New("destination directory is empty")
@@ -246,6 +265,9 @@ func detectMediaMetadata(filePath string) (contentType, format, extension string
 	if len(data) >= 2 && string(data[:2]) == "BM" {
 		return "image/bmp", "bmp", ".bmp", nil
 	}
+	if isAVIF(data) {
+		return "image/avif", "avif", ".avif", nil
+	}
 	trimmed := strings.TrimSpace(strings.TrimPrefix(string(data), "\ufeff"))
 	lower := strings.ToLower(trimmed)
 	if strings.HasPrefix(lower, "<svg") || (strings.HasPrefix(lower, "<?xml") && strings.Contains(lower, "<svg")) {
@@ -285,6 +307,32 @@ func detectMediaMetadata(filePath string) (contentType, format, extension string
 	return "", "", "", nil
 }
 
+// isAVIF recognizes AVIF image brands in an ISO BMFF ftyp box.
+func isAVIF(data []byte) bool {
+	if len(data) < 16 || string(data[4:8]) != "ftyp" {
+		return false
+	}
+	isAVIFBrand := func(brand []byte) bool {
+		return string(brand) == "avif" || string(brand) == "avis"
+	}
+	if isAVIFBrand(data[8:12]) {
+		return true
+	}
+	boxSize := int(data[0])<<24 | int(data[1])<<16 | int(data[2])<<8 | int(data[3])
+	if boxSize < 16 {
+		return false
+	}
+	if boxSize > len(data) {
+		boxSize = len(data)
+	}
+	for offset := 16; offset+4 <= boxSize; offset += 4 {
+		if isAVIFBrand(data[offset : offset+4]) {
+			return true
+		}
+	}
+	return false
+}
+
 // isAudioMP4 recognizes audio-specific ISO BMFF major brands. Generic MP4
 // brands such as isom, mp41, and mp42 do not prove that a file contains audio.
 func isAudioMP4(data []byte) bool {
@@ -313,7 +361,7 @@ func reconcileFileExtension(fileName, detectedExtension string) (string, bool) {
 	if base == "" {
 		base = "resource"
 	}
-	return base + detectedExtension, true
+	return limitFileNameLength(base+detectedExtension, 180), true
 }
 
 func normalizeContentType(value string) string {
@@ -368,14 +416,48 @@ func sanitizeFileName(name string) string {
 		return ""
 	}
 
+	name = limitFileNameLength(name, 180)
 	base := strings.ToUpper(strings.TrimSuffix(name, filepath.Ext(name)))
 	switch base {
 	case "CON", "PRN", "AUX", "NUL",
 		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
 		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
-		name = "_" + name
+		name = limitFileNameLength("_"+name, 180)
 	}
 	return name
+}
+
+// limitFileNameLength keeps filenames below common filesystem component
+// limits while preserving the extension and valid UTF-8 boundaries.
+func limitFileNameLength(name string, maxBytes int) string {
+	if maxBytes <= 0 || len(name) <= maxBytes {
+		return name
+	}
+	extension := filepath.Ext(name)
+	if len(extension) >= maxBytes {
+		return truncateUTF8(name, maxBytes)
+	}
+	base := strings.TrimSuffix(name, extension)
+	base = truncateUTF8(base, maxBytes-len(extension))
+	base = strings.TrimRight(base, ". ")
+	if base == "" {
+		base = "resource"
+	}
+	return base + extension
+}
+
+func truncateUTF8(value string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(value) <= maxBytes {
+		return value
+	}
+	value = value[:maxBytes]
+	for !utf8.ValidString(value) {
+		value = value[:len(value)-1]
+	}
+	return value
 }
 
 func addExtension(name string, contentType string) string {
@@ -395,9 +477,9 @@ func addExtension(name string, contentType string) string {
 		"audio/mp4":  ".m4a",
 	}
 	if extension := extensions[contentType]; extension != "" {
-		return name + extension
+		return limitFileNameLength(name+extension, 180)
 	}
-	return name
+	return limitFileNameLength(name, 180)
 }
 
 func saveWithoutOverwrite(tempPath string, destDir string, fileName string) (string, error) {
@@ -407,43 +489,31 @@ func saveWithoutOverwrite(tempPath string, destDir string, fileName string) (str
 	for index := 0; ; index++ {
 		candidateName := fileName
 		if index > 0 {
-			candidateName = fmt.Sprintf("%s (%d)%s", base, index, extension)
+			suffix := fmt.Sprintf(" (%d)", index)
+			maxBaseBytes := 180 - len(suffix) - len(extension)
+			if maxBaseBytes < 1 {
+				return "", errors.New("filename extension leaves no room for a collision suffix")
+			}
+			candidateBase := strings.TrimRight(truncateUTF8(base, maxBaseBytes), ". ")
+			if candidateBase == "" {
+				candidateBase = truncateUTF8("resource", maxBaseBytes)
+			}
+			candidateName = candidateBase + suffix + extension
 		}
 		candidatePath := filepath.Join(destDir, candidateName)
 
-		output, err := os.OpenFile(candidatePath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
-		if err != nil {
+		// The temporary file is created in destDir, so this is a same-volume
+		// atomic no-replace rename. Readers can never observe a partially copied
+		// final file, and a concurrent publisher cannot overwrite an existing one.
+		if err := publish.File(tempPath, candidatePath); err != nil {
 			if errors.Is(err, os.ErrExist) {
 				continue
 			}
 			return "", err
 		}
-
-		input, err := os.Open(tempPath)
-		if err != nil {
-			output.Close()
-			os.Remove(candidatePath)
-			return "", err
-		}
-		_, copyErr := io.Copy(output, input)
-		inputCloseErr := input.Close()
-		outputCloseErr := output.Close()
-		if copyErr != nil {
-			os.Remove(candidatePath)
-			return "", copyErr
-		}
-		if inputCloseErr != nil {
-			os.Remove(candidatePath)
-			return "", inputCloseErr
-		}
-		if outputCloseErr != nil {
-			os.Remove(candidatePath)
-			return "", outputCloseErr
-		}
 		return candidatePath, nil
 	}
 }
-
 
 // validateDownloadedContent treats the downloaded file signature as authoritative.
 // Servers sometimes return an incorrect or generic Content-Type; a resource is
@@ -485,6 +555,9 @@ func looksLikeImage(data []byte) bool {
 		return true
 	}
 	if len(data) >= 2 && string(data[:2]) == "BM" {
+		return true
+	}
+	if isAVIF(data) {
 		return true
 	}
 	trimmed := strings.TrimSpace(strings.TrimPrefix(string(data), "\ufeff"))

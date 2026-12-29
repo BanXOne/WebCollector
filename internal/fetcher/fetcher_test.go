@@ -1,6 +1,7 @@
 package fetcher
 
 import (
+	"errors"
 	"context"
 	"crypto/sha256"
 	"fmt"
@@ -11,7 +12,13 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
+
+func newTestDownloader(config Config) *Downloader {
+	config.HTTPClient = &http.Client{Timeout: config.Timeout}
+	return New(config)
+}
 
 func TestDownloadSuccessAndCollision(t *testing.T) {
 	body := "audio-data"
@@ -29,7 +36,7 @@ func TestDownloadSuccessAndCollision(t *testing.T) {
 	defer server.Close()
 
 	dir := t.TempDir()
-	downloader := New(Config{})
+	downloader := newTestDownloader(Config{})
 	first, err := downloader.Download(context.Background(), server.URL+"/audio", dir)
 	if err != nil {
 		t.Fatalf("首次下载失败: %v", err)
@@ -71,7 +78,7 @@ func TestDownloadSuccessAndCollision(t *testing.T) {
 }
 
 func TestDownloadRejectsInvalidURL(t *testing.T) {
-	downloader := New(Config{})
+	downloader := newTestDownloader(Config{})
 	invalidURLs := []string{
 		"",
 		"javascript:alert(1)",
@@ -99,7 +106,7 @@ func TestDownloadRejectsHTTPError(t *testing.T) {
 	}))
 	defer server.Close()
 
-	_, err := New(Config{}).Download(context.Background(), server.URL, t.TempDir())
+	_, err := newTestDownloader(Config{}).Download(context.Background(), server.URL, t.TempDir())
 	if err == nil || !strings.Contains(err.Error(), "404") {
 		t.Fatalf("预期返回 HTTP 404 错误，实际: %v", err)
 	}
@@ -115,7 +122,7 @@ func TestDownloadEnforcesStreamingSizeLimit(t *testing.T) {
 	defer server.Close()
 
 	dir := t.TempDir()
-	downloader := New(Config{MaxBytes: 4})
+	downloader := newTestDownloader(Config{MaxBytes: 4})
 	_, err := downloader.Download(context.Background(), server.URL+"/large.bin", dir)
 	if err == nil || !strings.Contains(err.Error(), ErrTooLarge.Error()) {
 		t.Fatalf("预期返回文件过大错误，实际: %v", err)
@@ -138,7 +145,7 @@ func TestDownloadSanitizesFileName(t *testing.T) {
 	}))
 	defer server.Close()
 
-	result, err := New(Config{}).Download(context.Background(), server.URL, t.TempDir())
+	result, err := newTestDownloader(Config{}).Download(context.Background(), server.URL, t.TempDir())
 	if err != nil {
 		t.Fatalf("下载失败: %v", err)
 	}
@@ -157,7 +164,7 @@ func TestDownloadInfersExtensionFromContentType(t *testing.T) {
 	}))
 	defer server.Close()
 
-	result, err := New(Config{}).Download(context.Background(), server.URL+"/download", t.TempDir())
+	result, err := newTestDownloader(Config{}).Download(context.Background(), server.URL+"/download", t.TempDir())
 	if err != nil {
 		t.Fatalf("下载失败: %v", err)
 	}
@@ -179,6 +186,7 @@ func TestValidateDownloadedContentRecognizesCommonFormats(t *testing.T) {
 		{"GIF", "image/gif", ResourceImage, []byte("GIF89a")},
 		{"WebP", "image/webp", ResourceImage, []byte("RIFFxxxxWEBP")},
 		{"BMP", "image/bmp", ResourceImage, []byte("BMxxxx")},
+		{"AVIF", "image/avif", ResourceImage, []byte{0, 0, 0, 24, 'f', 't', 'y', 'p', 'a', 'v', 'i', 'f', 0, 0, 0, 0, 'm', 'i', 'f', '1', 'a', 'v', 'i', 'f'}},
 		{"SVG", "image/svg+xml", ResourceImage, []byte("<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>")},
 		{"MP3 ID3", "audio/mpeg", ResourceAudio, []byte("ID3\x04\x00\x00")},
 		{"MP3 frame", "audio/mpeg", ResourceAudio, []byte{0xff, 0xfb, 0x90, 0x64}},
@@ -243,7 +251,7 @@ func TestDownloadResourceRemovesInvalidTemporaryFile(t *testing.T) {
 	defer server.Close()
 
 	dir := t.TempDir()
-	_, err := New(Config{}).DownloadResource(context.Background(), server.URL+"/image.png", dir, ResourceImage)
+	_, err := newTestDownloader(Config{}).DownloadResource(context.Background(), server.URL+"/image.png", dir, ResourceImage)
 	if err == nil || !strings.Contains(err.Error(), ErrInvalidResourceContent.Error()) {
 		t.Fatalf("expected content validation error, got: %v", err)
 	}
@@ -265,7 +273,7 @@ func TestDownloadResourceDetectsFormatAndCorrectsExtension(t *testing.T) {
 	defer server.Close()
 
 	dir := t.TempDir()
-	result, err := New(Config{}).DownloadResource(context.Background(), server.URL+"/cover.jpg", dir, ResourceImage)
+	result, err := newTestDownloader(Config{}).DownloadResource(context.Background(), server.URL+"/cover.jpg", dir, ResourceImage)
 	if err != nil {
 		t.Fatalf("DownloadResource() error = %v", err)
 	}
@@ -297,7 +305,7 @@ func TestDownloadResourceUsesSignatureWhenContentTypeIsIncorrectAndAddsExtension
 	defer server.Close()
 
 	dir := t.TempDir()
-	result, err := New(Config{}).DownloadResource(context.Background(), server.URL+"/asset", dir, ResourceImage)
+	result, err := newTestDownloader(Config{}).DownloadResource(context.Background(), server.URL+"/asset", dir, ResourceImage)
 	if err != nil {
 		t.Fatalf("DownloadResource() should trust a valid image signature: %v", err)
 	}
@@ -323,7 +331,7 @@ func TestDownloadResourceRejectsUnknownSignatureDespiteMediaContentType(t *testi
 	defer server.Close()
 
 	dir := t.TempDir()
-	_, err := New(Config{}).DownloadResource(context.Background(), server.URL+"/asset.png", dir, ResourceImage)
+	_, err := newTestDownloader(Config{}).DownloadResource(context.Background(), server.URL+"/asset.png", dir, ResourceImage)
 	if err == nil || !strings.Contains(err.Error(), ErrInvalidResourceContent.Error()) {
 		t.Fatalf("unknown file signature should be rejected, got %v", err)
 	}
@@ -346,6 +354,8 @@ func TestDetectMediaMetadataRecognizesSupportedFormats(t *testing.T) {
 		{"GIF", "image/gif", "gif", ".gif", []byte("GIF89a")},
 		{"WebP", "image/webp", "webp", ".webp", []byte("RIFFxxxxWEBP")},
 		{"BMP", "image/bmp", "bmp", ".bmp", []byte("BMxxxx")},
+		{"AVIF", "image/avif", "avif", ".avif", []byte{0, 0, 0, 24, 'f', 't', 'y', 'p', 'a', 'v', 'i', 'f', 0, 0, 0, 0, 'm', 'i', 'f', '1', 'a', 'v', 'i', 'f'}},
+		{"AVIF compatible brand", "image/avif", "avif", ".avif", []byte{0, 0, 0, 24, 'f', 't', 'y', 'p', 'm', 'i', 'f', '1', 0, 0, 0, 0, 'm', 'i', 'f', '1', 'a', 'v', 'i', 'f'}},
 		{"SVG", "image/svg+xml", "svg", ".svg", []byte("<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>")},
 		{"MP3", "audio/mpeg", "mp3", ".mp3", []byte("ID3\x04\x00\x00")},
 		{"WAV", "audio/wav", "wav", ".wav", []byte("RIFFxxxxWAVE")},
@@ -391,3 +401,87 @@ func TestReconcileFileExtension(t *testing.T) {
 		}
 	}
 }
+
+func TestSanitizeFileNameLimitsLengthAndPreservesExtension(t *testing.T) {
+	longASCII := strings.Repeat("a", 500) + ".jpg"
+	got := sanitizeFileName(longASCII)
+	if len(got) > 180 || filepath.Ext(got) != ".jpg" {
+		t.Fatalf("long filename was not safely limited: bytes=%d name=%q", len(got), got)
+	}
+
+	longUnicode := strings.Repeat("日", 100) + ".png"
+	got = sanitizeFileName(longUnicode)
+	if len(got) > 180 || filepath.Ext(got) != ".png" || !utf8.ValidString(got) {
+		t.Fatalf("Unicode filename was truncated unsafely: bytes=%d name=%q", len(got), got)
+	}
+
+	withoutExtension := sanitizeFileName(strings.Repeat("b", 180))
+	got = addExtension(withoutExtension, "image/png")
+	if len(got) > 180 || filepath.Ext(got) != ".png" {
+		t.Fatalf("extension addition exceeded filename limit: bytes=%d name=%q", len(got), got)
+	}
+}
+
+func TestSaveWithoutOverwriteKeepsCollisionSuffixWithinFilenameLimit(t *testing.T) {
+	dir := t.TempDir()
+	fileName := strings.Repeat("a", 176) + ".png"
+	if err := os.WriteFile(filepath.Join(dir, fileName), []byte("existing"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tempPath := filepath.Join(t.TempDir(), "download.part")
+	if err := os.WriteFile(tempPath, []byte("new"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	savedPath, err := saveWithoutOverwrite(tempPath, dir, fileName)
+	if err != nil {
+		t.Fatalf("saveWithoutOverwrite() error = %v", err)
+	}
+	if got := filepath.Base(savedPath); len(got) > 180 || filepath.Ext(got) != ".png" {
+		t.Fatalf("collision filename exceeded limit or lost extension: %d bytes, %q", len(got), got)
+	}
+}
+
+func TestSaveWithoutOverwriteAtomicallyMovesTemporaryFile(t *testing.T) {
+	destDir := t.TempDir()
+	tempDir := t.TempDir()
+	tempPath := filepath.Join(tempDir, "download.part")
+	want := []byte("complete downloaded content")
+	if err := os.WriteFile(tempPath, want, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	savedPath, err := saveWithoutOverwrite(tempPath, destDir, "resource.bin")
+	if err != nil {
+		t.Fatalf("saveWithoutOverwrite() error = %v", err)
+	}
+	got, err := os.ReadFile(savedPath)
+	if err != nil || string(got) != string(want) {
+		t.Fatalf("published file = %q, error = %v", got, err)
+	}
+	if _, err := os.Stat(tempPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("temporary source should be moved, stat error = %v", err)
+	}
+	entries, err := os.ReadDir(destDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "resource.bin" {
+		t.Fatalf("unexpected destination entries after publication: %#v", entries)
+	}
+}
+
+func TestSecureDownloaderRejectsPrivateAndMetadataAddresses(t *testing.T) {
+	for _, rawURL := range []string{
+		"http://127.0.0.1/private",
+		"http://192.168.1.1/",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://[::1]/",
+	} {
+		_, err := New(Config{}).Download(context.Background(), rawURL, t.TempDir())
+		if err == nil {
+			t.Errorf("expected private target %q to be rejected", rawURL)
+		}
+	}
+}
+

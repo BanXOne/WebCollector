@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Doupq/WebCollector/internal/fetcher"
+	"github.com/Doupq/WebCollector/internal/netguard"
 	"github.com/Doupq/WebCollector/internal/parser"
 )
 
@@ -24,9 +25,10 @@ const (
 )
 
 var (
-	ErrInvalidPageURL = errors.New("invalid page URL")
-	ErrPageTooLarge   = errors.New("page exceeds maximum response size")
-	ErrTooManyRedirects = errors.New("page exceeded the redirect limit")
+	ErrInvalidPageURL    = errors.New("invalid page URL")
+	ErrPageTooLarge      = errors.New("page exceeds maximum response size")
+	ErrTooManyRedirects  = errors.New("page exceeded the redirect limit")
+	ErrUnsafeOutputPath  = errors.New("resource directory resolves outside the collection directory")
 )
 
 // ProgressEvent describes a collection pipeline milestone or resource result.
@@ -54,6 +56,9 @@ type Config struct {
 	UserAgent    string
 	Download     fetcher.Config
 	Batch        fetcher.BatchConfig
+	// HTTPClient overrides the public-network-only page client. Callers
+	// supplying a custom client are responsible for equivalent SSRF protection.
+	HTTPClient *http.Client
 }
 
 // CollectRequest describes one webpage collection task.
@@ -117,6 +122,7 @@ type Collector struct {
 	maxPageBytes int64
 	userAgent    string
 	batch        *fetcher.BatchDownloader
+	secure       bool
 }
 
 // New creates a collector with safe defaults for page fetching and resource downloads.
@@ -139,11 +145,17 @@ func New(config Config) *Collector {
 		downloadConfig.UserAgent = userAgent
 	}
 
+	pageClient := config.HTTPClient
+	secure := pageClient == nil
+	if pageClient == nil {
+		pageClient = netguard.NewHTTPClient(pageTimeout)
+	}
 	return &Collector{
-		client:       &http.Client{Timeout: pageTimeout},
+		client:       pageClient,
 		maxPageBytes: maxPageBytes,
 		userAgent:    userAgent,
 		batch:        fetcher.NewBatchDownloader(fetcher.New(downloadConfig), config.Batch),
+		secure:       secure,
 	}
 }
 
@@ -167,6 +179,9 @@ func (c *Collector) CollectWithProgress(ctx context.Context, request CollectRequ
 	}
 
 	pageURL, err := validatePageURL(request.URL)
+	if err == nil && c.secure {
+		err = fmt.Errorf("%w: %w", ErrInvalidPageURL, netguard.ValidateURL(ctx, pageURL))
+	}
 	if err != nil {
 		return nil, &PageCollectionError{
 			Diagnostics: PageDiagnostics{
@@ -209,9 +224,26 @@ func (c *Collector) CollectWithProgress(ctx context.Context, request CollectRequ
 	pageDiagnostics.Stage = "completed"
 	emit(ProgressEvent{Stage: "page_parse", Message: "网页解析完成", Completed: 1, Total: 1, Succeeded: 1})
 
-	for _, dir := range []string{outputDir, imageDir, audioDir} {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return nil, fmt.Errorf("create collection directory %q: %w", dir, err)
+	if err := os.MkdirAll(outputDir, 0o755); err != nil {
+		return nil, fmt.Errorf("create collection directory %q: %w", outputDir, err)
+	}
+	for _, dir := range []string{imageDir, audioDir} {
+		if _, err := os.Lstat(dir); err == nil {
+			// Validate existing links before creating anything through them.
+			if err := ensureDirectoryWithinRoot(outputDir, dir); err != nil {
+				return nil, fmt.Errorf("validate resource directory %q: %w", dir, err)
+			}
+		} else if errors.Is(err, os.ErrNotExist) {
+			// The parent exists, so a single mkdir avoids following a link inserted
+			// between a prior existence check and recursive directory creation.
+			if err := os.Mkdir(dir, 0o755); err != nil && !errors.Is(err, os.ErrExist) {
+				return nil, fmt.Errorf("create collection directory %q: %w", dir, err)
+			}
+			if err := ensureDirectoryWithinRoot(outputDir, dir); err != nil {
+				return nil, fmt.Errorf("validate resource directory %q: %w", dir, err)
+			}
+		} else {
+			return nil, fmt.Errorf("inspect collection directory %q: %w", dir, err)
 		}
 	}
 
@@ -267,6 +299,40 @@ func (c *Collector) CollectWithProgress(ctx context.Context, request CollectRequ
 	}, nil
 }
 
+// ensureDirectoryWithinRoot rejects symlinks and Windows junctions that redirect
+// resource writes outside the collection directory.
+func ensureDirectoryWithinRoot(root, dir string) error {
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return fmt.Errorf("inspect resource directory: %w", err)
+	}
+	if isDirectoryLink(info) {
+		return fmt.Errorf("%w: resource directory is a symbolic link or junction: %s", ErrUnsafeOutputPath, dir)
+	}
+
+	resolvedRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return fmt.Errorf("resolve collection directory: %w", err)
+	}
+	resolvedDir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return fmt.Errorf("resolve resource directory: %w", err)
+	}
+	relative, err := filepath.Rel(resolvedRoot, resolvedDir)
+	if err != nil || relative == "." || relative == ".." ||
+		strings.HasPrefix(relative, ".."+string(filepath.Separator)) || filepath.IsAbs(relative) {
+		return fmt.Errorf("%w: %s", ErrUnsafeOutputPath, dir)
+	}
+	resolvedInfo, err := os.Stat(resolvedDir)
+	if err != nil {
+		return fmt.Errorf("inspect resource directory: %w", err)
+	}
+	if !resolvedInfo.IsDir() {
+		return fmt.Errorf("resource path is not a directory: %s", dir)
+	}
+	return nil
+}
+
 func (c *Collector) fetchPage(ctx context.Context, rawURL string) (html, finalURL string, diagnostics *PageDiagnostics, err error) {
 	startedAt := time.Now()
 	diagnostics = &PageDiagnostics{URL: rawURL, Stage: "page_fetch"}
@@ -292,6 +358,11 @@ func (c *Collector) fetchPage(ctx context.Context, rawURL string) (html, finalUR
 		diagnostics.FinalURL = next.URL.String()
 		if len(via) >= 10 {
 			return fmt.Errorf("%w: %s", ErrTooManyRedirects, next.URL.String())
+		}
+		if c.secure {
+			if err := netguard.ValidateURL(next.Context(), next.URL.String()); err != nil {
+				return err
+			}
 		}
 		return nil
 	}
@@ -345,7 +416,7 @@ func classifyPageError(err error) string {
 		return "timeout"
 	case errors.Is(err, ErrPageTooLarge):
 		return "too_large"
-	case errors.Is(err, ErrTooManyRedirects):
+	case errors.Is(err, ErrTooManyRedirects), errors.Is(err, netguard.ErrUnsafeAddress):
 		return "redirect_error"
 	}
 	var statusErr *PageHTTPError

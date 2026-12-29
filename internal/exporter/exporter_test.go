@@ -100,6 +100,7 @@ func testResult(t *testing.T) *collector.CollectResult {
 		Quality: collector.QualityReport{Status: "warning", Checked: 2, Passed: 1, Warnings: 1, Issues: []collector.QualityIssue{{
 			ResourceURL: "https://cdn.example.com/missing.jpg", ResourceType: "image",
 			Kind: "missing_file", Message: "下载记录对应的文件不存在",
+			Path: filepath.Join(root, "images", "missing.jpg"),
 		}}},
 	}
 }
@@ -151,7 +152,7 @@ func TestMarkdownIncludesPageAndResourceResults(t *testing.T) {
 		"- 名称：第一课听力",
 		"- 所属区域：audio-player（元素：audio）",
 		"| image | skipped | — | — | — |",
-		"[missing_file] https://cdn.example.com/missing.jpg",
+		"[missing\\_file] https://cdn.example.com/missing.jpg",
 	} {
 		if !strings.Contains(content, expected) {
 			t.Errorf("Markdown() does not contain %q\n%s", expected, content)
@@ -288,6 +289,14 @@ func TestJSONProducesValidCollectionDocument(t *testing.T) {
 	if !ok || failedItem["httpStatusCode"] != float64(404) || failedItem["errorKind"] != "http_error" {
 		t.Errorf("JSON error diagnostics were not preserved: %#v", items[1])
 	}
+	quality, ok = decoded["quality"].(map[string]any)
+	if !ok {
+		t.Fatalf("quality report was not preserved: %#v", decoded["quality"])
+	}
+	issues, ok := quality["issues"].([]any)
+	if !ok || len(issues) != 1 || issues[0].(map[string]any)["path"] != "images/missing.jpg" {
+		t.Errorf("quality issue path should be portable and relative: %#v", quality["issues"])
+	}
 	if strings.Contains(string(data), result.OutputDir) {
 		t.Errorf("JSON output contains an absolute collection directory")
 	}
@@ -384,6 +393,31 @@ func TestSaveBundleDoesNotCreatePartialMarkdownWhenJSONExists(t *testing.T) {
 	}
 }
 
+func TestWriteNewFileDoesNotExposePartialOrOverwriteExistingFiles(t *testing.T) {
+	root := t.TempDir()
+	outputPath := filepath.Join(root, "export.json")
+	if err := os.WriteFile(outputPath, []byte("existing"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeNewFile(outputPath, []byte("replacement")); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("writeNewFile() error = %v, want os.ErrExist", err)
+	}
+	data, err := os.ReadFile(outputPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "existing" {
+		t.Fatalf("existing export was changed: %q", data)
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "export.json" {
+		t.Fatalf("temporary export file was not cleaned up: %#v", entries)
+	}
+}
+
 func TestExportRejectsInvalidInput(t *testing.T) {
 	if _, err := Markdown(nil); !errors.Is(err, ErrInvalidResult) {
 		t.Errorf("Markdown(nil) error = %v", err)
@@ -393,5 +427,58 @@ func TestExportRejectsInvalidInput(t *testing.T) {
 	}
 	if err := SaveJSON(testResult(t), " "); err == nil {
 		t.Error("SaveJSON() with empty path should fail")
+	}
+}
+
+
+func TestMarkdownEscapesUntrustedMetadataAndKeepsItSingleLine(t *testing.T) {
+	result := testResult(t)
+	result.Page.Title = "标题\n\n## injected heading **bold**"
+	result.Page.Description = "描述\r\n- injected list"
+	result.Page.ImageDetails[0].Name = "封面\n\n### injected resource heading"
+	result.Page.ImageDetails[0].Area = "<script>alert(1)</script>"
+
+	data, err := Markdown(result)
+	if err != nil {
+		t.Fatalf("Markdown() error = %v", err)
+	}
+	content := string(data)
+
+	for _, unsafe := range []string{
+		"\n## injected heading",
+		"\n- injected list",
+		"\n### injected resource heading",
+		"<script>",
+		"**bold**",
+	} {
+		if strings.Contains(content, unsafe) {
+			t.Errorf("untrusted metadata was not safely escaped (%q):\n%s", unsafe, content)
+		}
+	}
+	for _, safe := range []string{
+		"标题  \\#\\# injected heading \\*\\*bold\\*\\*",
+		"描述  - injected list",
+		"封面  \\#\\#\\# injected resource heading",
+		"&lt;script&gt;alert(1)&lt;/script&gt;",
+	} {
+		if !strings.Contains(content, safe) {
+			t.Errorf("escaped metadata should contain %q:\n%s", safe, content)
+		}
+	}
+}
+
+
+
+func TestExportRejectsResourcePathsOutsideCollectionDirectory(t *testing.T) {
+	result := testResult(t)
+	result.Downloads.Items[0].Download.Path = filepath.Join(filepath.Dir(result.OutputDir), "outside.jpg")
+	if _, err := JSON(result); !errors.Is(err, ErrInvalidResult) {
+		t.Fatalf("JSON() error = %v, want ErrInvalidResult for an escaping download path", err)
+	}
+
+	result = testResult(t)
+	result.Quality.Issues[0].Path = filepath.Join(filepath.Dir(result.OutputDir), "outside.jpg")
+	if _, err := Markdown(result); !errors.Is(err, ErrInvalidResult) {
+		t.Fatalf("Markdown() error = %v, want ErrInvalidResult for an escaping quality path", err)
 	}
 }

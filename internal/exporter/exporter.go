@@ -12,6 +12,7 @@ import (
 	"github.com/Doupq/WebCollector/internal/collector"
 	"github.com/Doupq/WebCollector/internal/fetcher"
 	"github.com/Doupq/WebCollector/internal/parser"
+	"github.com/Doupq/WebCollector/internal/publish"
 )
 
 var ErrInvalidResult = errors.New("invalid collection result")
@@ -116,6 +117,15 @@ func JSON(result *collector.CollectResult) ([]byte, error) {
 	if strings.TrimSpace(result.AudioDir) != "" {
 		exportResult.AudioDir = relativeResourcePath(result.OutputDir, result.AudioDir)
 	}
+	quality := exportResult.Quality
+	quality.Issues = append([]collector.QualityIssue(nil), result.Quality.Issues...)
+	for i := range quality.Issues {
+		if strings.TrimSpace(quality.Issues[i].Path) != "" {
+			quality.Issues[i].Path = relativeResourcePath(result.OutputDir, quality.Issues[i].Path)
+		}
+	}
+	exportResult.Quality = quality
+
 	if result.Downloads != nil {
 		downloads := *result.Downloads
 		downloads.Items = append([]fetcher.BatchItemResult(nil), result.Downloads.Items...)
@@ -158,8 +168,8 @@ func Markdown(result *collector.CollectResult) ([]byte, error) {
 		title = result.PageURL
 	}
 	fmt.Fprintf(&output, "# %s\n\n", escapeMarkdown(title))
-	fmt.Fprintf(&output, "- 原始网址：%s\n", result.SourceURL)
-	fmt.Fprintf(&output, "- 最终网址：%s\n", result.PageURL)
+	fmt.Fprintf(&output, "- 原始网址：%s\n", escapeMarkdown(result.SourceURL))
+	fmt.Fprintf(&output, "- 最终网址：%s\n", escapeMarkdown(result.PageURL))
 	fmt.Fprintf(&output, "- 采集开始：%s\n", result.StartedAt.Format("2006-01-02 15:04:05"))
 	fmt.Fprintf(&output, "- 采集完成：%s\n", result.FinishedAt.Format("2006-01-02 15:04:05"))
 	if strings.TrimSpace(page.Description) != "" {
@@ -168,16 +178,16 @@ func Markdown(result *collector.CollectResult) ([]byte, error) {
 
 	diagnostics := result.PageDiagnostics
 	output.WriteString("\n## 页面采集诊断\n\n")
-	fmt.Fprintf(&output, "- 请求网址：%s\n", diagnostics.URL)
+	fmt.Fprintf(&output, "- 请求网址：%s\n", escapeMarkdown(diagnostics.URL))
 	if diagnostics.FinalURL != "" {
-		fmt.Fprintf(&output, "- 最终网址：%s\n", diagnostics.FinalURL)
+		fmt.Fprintf(&output, "- 最终网址：%s\n", escapeMarkdown(diagnostics.FinalURL))
 	}
 	fmt.Fprintf(&output, "- 阶段：%s\n", diagnostics.Stage)
 	if diagnostics.HTTPStatusCode > 0 {
 		fmt.Fprintf(&output, "- HTTP 状态码：%d\n", diagnostics.HTTPStatusCode)
 	}
 	if diagnostics.ContentType != "" {
-		fmt.Fprintf(&output, "- Content-Type：%s\n", diagnostics.ContentType)
+		fmt.Fprintf(&output, "- Content-Type：%s\n", escapeMarkdown(diagnostics.ContentType))
 	}
 	fmt.Fprintf(&output, "- 响应大小：%d bytes\n", diagnostics.SizeBytes)
 	fmt.Fprintf(&output, "- 页面请求耗时：%d ms\n", diagnostics.DurationMs)
@@ -203,7 +213,7 @@ func Markdown(result *collector.CollectResult) ([]byte, error) {
 		output.WriteString("（无）\n")
 	} else {
 		for _, link := range page.Links {
-			fmt.Fprintf(&output, "- %s\n", link)
+			fmt.Fprintf(&output, "- %s\n", escapeMarkdown(link))
 		}
 	}
 
@@ -220,7 +230,7 @@ func Markdown(result *collector.CollectResult) ([]byte, error) {
 	fmt.Fprintf(&output, "- 正常：%d\n", result.Quality.Passed)
 	fmt.Fprintf(&output, "- 警告：%d\n", result.Quality.Warnings)
 	for _, issue := range result.Quality.Issues {
-		fmt.Fprintf(&output, "- [%s] %s：%s\n", issue.Kind, issue.ResourceURL, escapeMarkdown(issue.Message))
+		fmt.Fprintf(&output, "- [%s] %s：%s\n", escapeMarkdown(issue.Kind), escapeMarkdown(issue.ResourceURL), escapeMarkdown(issue.Message))
 	}
 
 	manifest := BuildResourceManifest(result)
@@ -288,8 +298,8 @@ func SaveMarkdown(result *collector.CollectResult, outputPath string) error {
 	return writeNewFile(outputPath, data)
 }
 
-// SaveBundle writes index.md and result.json into the collection directory.
-// It refuses to overwrite either file and removes index.md if JSON creation fails.
+// SaveBundle writes result.json first and index.md last as the bundle completion marker.
+// It refuses to overwrite either file and removes result.json if Markdown publication fails.
 func SaveBundle(result *collector.CollectResult) error {
 	if err := validateResult(result); err != nil {
 		return err
@@ -318,11 +328,13 @@ func SaveBundle(result *collector.CollectResult) error {
 		return fmt.Errorf("check export file %q: %w", jsonPath, err)
 	}
 
-	if err := SaveMarkdown(result, markdownPath); err != nil {
+	if err := SaveJSON(result, jsonPath); err != nil {
 		return err
 	}
-	if err := SaveJSON(result, jsonPath); err != nil {
-		_ = os.Remove(markdownPath)
+	if err := SaveMarkdown(result, markdownPath); err != nil {
+		if cleanupErr := os.Remove(jsonPath); cleanupErr != nil && !errors.Is(cleanupErr, os.ErrNotExist) {
+			return fmt.Errorf("%w; remove incomplete JSON export %q: %v", err, jsonPath, cleanupErr)
+		}
 		return err
 	}
 	return nil
@@ -334,6 +346,54 @@ func validateResult(result *collector.CollectResult) error {
 	}
 	if strings.TrimSpace(result.OutputDir) == "" {
 		return fmt.Errorf("%w: output directory is empty", ErrInvalidResult)
+	}
+	for label, path := range map[string]string{"image directory": result.ImageDir, "audio directory": result.AudioDir} {
+		if strings.TrimSpace(path) == "" {
+			continue
+		}
+		if err := validateContainedPath(result.OutputDir, path); err != nil {
+			return fmt.Errorf("%w: %s: %v", ErrInvalidResult, label, err)
+		}
+	}
+	if result.Downloads != nil {
+		for index, item := range result.Downloads.Items {
+			if item.Download == nil || strings.TrimSpace(item.Download.Path) == "" {
+				continue
+			}
+			if err := validateContainedPath(result.OutputDir, item.Download.Path); err != nil {
+				return fmt.Errorf("%w: download item %d path: %v", ErrInvalidResult, index, err)
+			}
+		}
+	}
+	for index, issue := range result.Quality.Issues {
+		if strings.TrimSpace(issue.Path) == "" {
+			continue
+		}
+		if err := validateContainedPath(result.OutputDir, issue.Path); err != nil {
+			return fmt.Errorf("%w: quality issue %d path: %v", ErrInvalidResult, index, err)
+		}
+	}
+	return nil
+}
+
+// validateContainedPath rejects absolute or relative resource paths that escape
+// the collection directory. Exported links must never silently degrade to a
+// basename when their source path is outside the bundle.
+func validateContainedPath(outputDir, resourcePath string) error {
+	root, err := filepath.Abs(filepath.Clean(outputDir))
+	if err != nil {
+		return fmt.Errorf("resolve collection directory: %w", err)
+	}
+	candidate, err := filepath.Abs(filepath.Clean(resourcePath))
+	if err != nil {
+		return fmt.Errorf("resolve resource path: %w", err)
+	}
+	relative, err := filepath.Rel(root, candidate)
+	if err != nil {
+		return fmt.Errorf("compare resource path: %w", err)
+	}
+	if relative == "." || relative == ".." || filepath.IsAbs(relative) || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("resource path %q is outside collection directory", resourcePath)
 	}
 	return nil
 }
@@ -358,7 +418,7 @@ func writeResources(output *bytes.Buffer, result *collector.CollectResult, resou
 		context := resourceContextFor(result.Page, resourceType, resourceURL)
 		item, exists := downloads[resourceURL]
 		if !exists {
-			fmt.Fprintf(output, "- %s（未下载）\n", resourceURL)
+			fmt.Fprintf(output, "- %s（未下载）\n", escapeMarkdown(resourceURL))
 			writeResourceContext(output, context)
 			continue
 		}
@@ -366,7 +426,7 @@ func writeResources(output *bytes.Buffer, result *collector.CollectResult, resou
 		switch item.Status {
 		case fetcher.BatchSucceeded:
 			if item.Download == nil {
-				fmt.Fprintf(output, "- %s（下载成功，但缺少文件信息）\n", resourceURL)
+				fmt.Fprintf(output, "- %s（下载成功，但缺少文件信息）\n", escapeMarkdown(resourceURL))
 				writeResourceContext(output, context)
 				continue
 			}
@@ -379,17 +439,17 @@ func writeResources(output *bytes.Buffer, result *collector.CollectResult, resou
 			default:
 				fmt.Fprintf(output, "- %s（下载成功）\n", relativePath)
 			}
-			fmt.Fprintf(output, "  - 来源：%s\n", resourceURL)
+			fmt.Fprintf(output, "  - 来源：%s\n", escapeMarkdown(resourceURL))
 		case fetcher.BatchSkipped:
 			if item.DuplicateOf != nil {
-				fmt.Fprintf(output, "- %s（重复资源，已跳过；首次索引：%d）\n", resourceURL, *item.DuplicateOf)
+				fmt.Fprintf(output, "- %s（重复资源，已跳过；首次索引：%d）\n", escapeMarkdown(resourceURL), *item.DuplicateOf)
 			} else {
-				fmt.Fprintf(output, "- %s（已跳过）\n", resourceURL)
+				fmt.Fprintf(output, "- %s（已跳过）\n", escapeMarkdown(resourceURL))
 			}
 		case fetcher.BatchCanceled:
-			fmt.Fprintf(output, "- %s（已取消）\n", resourceURL)
+			fmt.Fprintf(output, "- %s（已取消）\n", escapeMarkdown(resourceURL))
 		default:
-			fmt.Fprintf(output, "- %s（下载失败：%s）\n", resourceURL, escapeMarkdown(item.Error))
+			fmt.Fprintf(output, "- %s（下载失败：%s）\n", escapeMarkdown(resourceURL), escapeMarkdown(item.Error))
 		}
 		writeResourceContext(output, context)
 		writeItemDiagnostics(output, item)
@@ -432,7 +492,7 @@ func writeResourceContext(output *bytes.Buffer, detail parser.ResourceContext) {
 		fmt.Fprintf(output, "  - 所属章节：%s\n", escapeMarkdown(detail.Section))
 	}
 	if detail.Area != "" || detail.Element != "" {
-		fmt.Fprintf(output, "  - 所属区域：%s（元素：%s）\n", detail.Area, detail.Element)
+		fmt.Fprintf(output, "  - 所属区域：%s（元素：%s）\n", escapeMarkdown(detail.Area), escapeMarkdown(detail.Element))
 	}
 	if detail.Context != "" {
 		fmt.Fprintf(output, "  - 周围内容：%s\n", escapeMarkdown(detail.Context))
@@ -480,11 +540,20 @@ func relativeResourcePath(outputDir, resourcePath string) string {
 }
 
 func escapeMarkdown(value string) string {
+	value = strings.NewReplacer("\r", " ", "\n", " ", "\t", " ").Replace(value)
 	replacer := strings.NewReplacer(
+		"&", "&amp;",
+		"<", "&lt;",
+		">", "&gt;",
 		"\\", "\\\\",
 		"[", "\\[",
 		"]", "\\]",
 		"|", "\\|",
+		"*", "\\*",
+		"_", "\\_",
+		"`", "\\`",
+		"~", "\\~",
+		"#", "\\#",
 	)
 	return replacer.Replace(value)
 }
@@ -495,20 +564,38 @@ func writeNewFile(outputPath string, data []byte) error {
 		return errors.New("export output path is empty")
 	}
 
-	file, err := os.OpenFile(outputPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	temp, err := os.CreateTemp(filepath.Dir(outputPath), ".webcollector-export-*.tmp")
 	if err != nil {
-		return fmt.Errorf("create export file %q: %w", outputPath, err)
+		return fmt.Errorf("create temporary export file: %w", err)
+	}
+	tempPath := temp.Name()
+	defer os.Remove(tempPath)
+
+	if err := temp.Chmod(0o644); err != nil {
+		_ = temp.Close()
+		return fmt.Errorf("set export file permissions: %w", err)
+	}
+	written, writeErr := temp.Write(data)
+	if writeErr == nil && written != len(data) {
+		writeErr = fmt.Errorf("short write: wrote %d of %d bytes", written, len(data))
+	}
+	if writeErr != nil {
+		_ = temp.Close()
+		return fmt.Errorf("write temporary export file: %w", writeErr)
+	}
+	if err := temp.Sync(); err != nil {
+		_ = temp.Close()
+		return fmt.Errorf("flush temporary export file: %w", err)
+	}
+	if err := temp.Close(); err != nil {
+		return fmt.Errorf("close temporary export file: %w", err)
 	}
 
-	_, writeErr := file.Write(data)
-	closeErr := file.Close()
-	if writeErr != nil {
-		_ = os.Remove(outputPath)
-		return fmt.Errorf("write export file %q: %w", outputPath, writeErr)
-	}
-	if closeErr != nil {
-		_ = os.Remove(outputPath)
-		return fmt.Errorf("close export file %q: %w", outputPath, closeErr)
+	// A same-directory atomic no-replace rename publishes the complete file.
+	// Unlike hard links, this also works on filesystems such as exFAT that do
+	// not support hard-link creation.
+	if err := publish.File(tempPath, outputPath); err != nil {
+		return fmt.Errorf("publish export file %q: %w", outputPath, err)
 	}
 	return nil
 }

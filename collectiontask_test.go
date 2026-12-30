@@ -447,3 +447,48 @@ func TestRepeatedCancelRequestsRemainIdempotent(t *testing.T) {
 		t.Fatalf("repeated cancellation unexpectedly retained a result: %#v", canceled.Result)
 	}
 }
+
+
+func TestCollectionTaskRetryMetadataPreservesModeAndSelection(t *testing.T) {
+	cases := []struct {
+		name       string
+		useBrowser bool
+		selected   []string
+		wantNil    bool
+	}{
+		{name: "ordinary all resources", selected: nil, wantNil: true},
+		{name: "browser all resources", useBrowser: true, selected: nil, wantNil: true},
+		{name: "ordinary selected resources", selected: []string{"https://cdn.example/image.png"}},
+		{name: "browser selected empty resources", useBrowser: true, selected: []string{}},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			info := CollectionTaskInfo{
+				ID: "task", URL: "https://example.com/", UseBrowser: test.useBrowser,
+				Selected: cloneSelected(test.selected),
+			}
+			data, err := json.Marshal(info)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var restored CollectionTaskInfo
+			if err := json.Unmarshal(data, &restored); err != nil {
+				t.Fatal(err)
+			}
+			if restored.UseBrowser != test.useBrowser {
+				t.Fatalf("UseBrowser = %v, want %v", restored.UseBrowser, test.useBrowser)
+			}
+			if (restored.Selected == nil) != test.wantNil {
+				t.Fatalf("Selected nil = %v, want %v", restored.Selected == nil, test.wantNil)
+			}
+			if len(restored.Selected) != len(test.selected) {
+				t.Fatalf("Selected = %#v, want %#v", restored.Selected, test.selected)
+			}
+			for i := range test.selected {
+				if restored.Selected[i] != test.selected[i] {
+					t.Fatalf("Selected = %#v, want %#v", restored.Selected, test.selected)
+				}
+			}
+		})
+	}
+}

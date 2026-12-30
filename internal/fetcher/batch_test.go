@@ -367,3 +367,37 @@ func TestBatchContentDeduplicationKeepsEarliestInputResource(t *testing.T) {
 		t.Fatalf("expected one canonical image file, found %d", len(entries))
 	}
 }
+
+
+func TestBatchDownloadEnforcesTotalRetainedBytes(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		if r.URL.Path == "/first.png" {
+			_, _ = w.Write([]byte("\x89PNG\r\n\x1a\nfirst-resource"))
+			return
+		}
+		_, _ = w.Write([]byte("\x89PNG\r\n\x1a\nsecond-resource"))
+	}))
+	defer server.Close()
+
+	imageDir := t.TempDir()
+	result := NewBatchDownloader(newTestDownloader(Config{}), BatchConfig{
+		Concurrency: 1, Retries: -1, MaxTotalBytes: 30,
+	}).Download(context.Background(), []Resource{
+		{URL: server.URL + "/first.png", Type: ResourceImage},
+		{URL: server.URL + "/second.png", Type: ResourceImage},
+	}, imageDir, t.TempDir())
+
+	if result.Succeeded != 1 || result.Failed != 1 {
+		t.Fatalf("total retained byte limit was not enforced: %+v", result)
+	}
+	if result.Items[1].ErrorKind != limitErrorKind {
+		t.Fatalf("over-limit resource error kind = %q, want %q", result.Items[1].ErrorKind, limitErrorKind)
+	}
+	if _, err := os.Stat(filepath.Join(imageDir, "first.png")); err != nil {
+		t.Fatalf("first resource should remain: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(imageDir, "second.png")); !os.IsNotExist(err) {
+		t.Fatalf("over-limit resource should be removed, stat error = %v", err)
+	}
+}

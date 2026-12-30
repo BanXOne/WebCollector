@@ -133,11 +133,47 @@ func (s *Session) OpenLogin(ctx context.Context, rawURL string) error {
 	if err != nil {
 		return err
 	}
-	tab, _ := chromedp.NewContext(browser) // closed by the user or Close
+	tab, cancelTab := chromedp.NewContext(browser) // closed by the user or Close
+	s.mu.Lock()
+	s.cancels = append(s.cancels, cancelTab)
+	s.mu.Unlock()
+	if err := s.guardRequests(tab); err != nil {
+		cancelTab()
+		return fmt.Errorf("启用登录页面网络保护失败: %w", err)
+	}
 	if err := chromedp.Run(tab, chromedp.Navigate(rawURL)); err != nil {
+		cancelTab()
 		return fmt.Errorf("打开登录页面失败: %w", err)
 	}
 	return nil
+}
+
+// guardRequests intercepts HTTP(S) requests in a browser tab before they are
+// sent. It is used for both the interactive login tab and rendered collection
+// tabs so that navigation and subresource requests share the same URL policy.
+func (s *Session) guardRequests(tab context.Context) error {
+	chromedp.ListenTarget(tab, func(event any) {
+		paused, ok := event.(*fetch.EventRequestPaused)
+		if !ok {
+			return
+		}
+		go func() {
+			executor := cdp.WithExecutor(tab, chromedp.FromContext(tab).Target)
+			requestURL := paused.Request.URL
+			if strings.HasPrefix(requestURL, "http:") || strings.HasPrefix(requestURL, "https:") {
+				validate := s.Validate
+				if validate == nil {
+					validate = netguard.ValidateURL
+				}
+				if validate(tab, requestURL) != nil {
+					_ = fetch.FailRequest(paused.RequestID, network.ErrorReasonBlockedByClient).Do(executor)
+					return
+				}
+			}
+			_ = fetch.ContinueRequest(paused.RequestID).Do(executor)
+		}()
+	})
+	return chromedp.Run(tab, fetch.Enable())
 }
 
 // Render loads rawURL in a temporary tab and returns the resulting DOM.
@@ -153,25 +189,10 @@ func (s *Session) Render(ctx context.Context, rawURL string, maxBytes int64) (*P
 	tab, cancelTimeout := context.WithTimeout(tab, renderTimeout)
 	defer cancelTimeout()
 
-	chromedp.ListenTarget(tab, func(event any) {
-		paused, ok := event.(*fetch.EventRequestPaused)
-		if !ok {
-			return
-		}
-		go func() {
-			executor := cdp.WithExecutor(tab, chromedp.FromContext(tab).Target)
-			requestURL := paused.Request.URL
-			if strings.HasPrefix(requestURL, "http:") || strings.HasPrefix(requestURL, "https:") {
-				if s.Validate(tab, requestURL) != nil {
-					_ = fetch.FailRequest(paused.RequestID, network.ErrorReasonBlockedByClient).Do(executor)
-					return
-				}
-			}
-			_ = fetch.ContinueRequest(paused.RequestID).Do(executor)
-		}()
-	})
-
-	response, err := chromedp.RunResponse(tab, fetch.Enable(), chromedp.Navigate(rawURL))
+	if err := s.guardRequests(tab); err != nil {
+		return nil, fmt.Errorf("启用网页请求保护失败: %w", err)
+	}
+	response, err := chromedp.RunResponse(tab, chromedp.Navigate(rawURL))
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()

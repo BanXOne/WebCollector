@@ -67,6 +67,7 @@ const filteredHistory = computed(() => {
 const isBusy = computed(
   () =>
     isPreviewing.value ||
+    snapshotBusy.value ||
     batchRunning.value ||
     taskStatus.value === 'queued' ||
     taskStatus.value === 'running',

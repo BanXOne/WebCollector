@@ -90,6 +90,8 @@ export interface CollectionTaskInfo {
     "result"?: CollectionResponse | null;
     "error"?: string;
     "pageDiagnostics"?: collector$0.PageDiagnostics | null;
+    "useBrowser": boolean;
+    "selected": string[] | null;
 }
 
 export enum CollectionTaskStatus {

@@ -250,7 +250,12 @@ func (b *BatchDownloader) DownloadWithProgress(ctx context.Context, resources []
 				if item.Status == BatchSucceeded && item.Download != nil {
 					if totalBytes+item.Download.Size > b.maxTotalBytes {
 						full = true
-						if err := os.Remove(item.Download.Path); err == nil {
+						if err := os.Remove(item.Download.Path); err != nil {
+							item.Status = BatchFailed
+							item.Error = fmt.Sprintf("超过单次下载总大小上限，且无法清理超限文件：%v", err)
+							item.ErrorKind = "filesystem_error"
+							item.Download = nil
+						} else {
 							item = sizeLimitItem(resource)
 						}
 					} else {

@@ -134,3 +134,11 @@ export function StartCollectionWithLogin(pageURL: string, outputRoot: string, se
 export function StartCollectionWithLoginAll(pageURL: string, outputRoot: string): $CancellablePromise<$models.CollectionTaskInfo | null> {
     return $Call.ByID(245666647, pageURL, outputRoot);
 }
+
+/**
+ * SaveCurrentDOMSnapshot captures the current page in the interactive login browser.
+ * It does not navigate or interact with page controls.
+ */
+export function SaveCurrentDOMSnapshot(outputDir: string, sequence: number): $CancellablePromise<{ url: string; title: string; htmlPath: string; capturedAt: string } | null> {
+    return $Call.ByID(3523817875, outputDir, sequence);
+}

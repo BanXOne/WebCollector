@@ -34,6 +34,8 @@ type CollectionTaskInfo struct {
 	Result          *CollectionResponse        `json:"result,omitempty"`
 	Error           string                     `json:"error,omitempty"`
 	PageDiagnostics *collector.PageDiagnostics `json:"pageDiagnostics,omitempty"`
+	UseBrowser      bool                       `json:"useBrowser"`
+	Selected        []string                   `json:"selected"`
 }
 
 type collectionTask struct {
@@ -95,6 +97,8 @@ func (s *CollectionService) startTask(pageURL, outputRoot string, selected []str
 			ID:        id,
 			URL:       pageURL,
 			Status:    CollectionTaskQueued,
+			UseBrowser: useBrowser,
+			Selected:  cloneSelected(selected),
 			CreatedAt: time.Now(),
 		},
 		cancel: cancel,
@@ -225,6 +229,13 @@ func (s *CollectionService) runCollectionTask(parentCtx context.Context, task *c
 
 	s.emitTaskStatus(info)
 	taskCancel()
+}
+
+func cloneSelected(selected []string) []string {
+	if selected == nil {
+		return nil
+	}
+	return append([]string{}, selected...)
 }
 
 func newCollectionTaskID() (string, error) {

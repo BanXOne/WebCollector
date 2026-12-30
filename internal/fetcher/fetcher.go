@@ -40,6 +40,9 @@ type Config struct {
 	// HTTPClient overrides the default public-network-only client. Callers
 	// supplying a custom client are responsible for equivalent SSRF protection.
 	HTTPClient *http.Client
+	// Jar supplies login cookies to the default client. It is ignored when
+	// HTTPClient is set.
+	Jar http.CookieJar
 }
 
 // Downloader downloads HTTP(S) resources to a local directory.
@@ -112,6 +115,7 @@ func New(config Config) *Downloader {
 	secure := client == nil
 	if client == nil {
 		client = netguard.NewHTTPClient(timeout)
+		client.Jar = config.Jar
 	}
 	return &Downloader{
 		client:    client,

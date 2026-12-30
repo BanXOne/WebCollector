@@ -20,12 +20,12 @@ func main() {
 		Name:        "WebCollector",
 		Description: "网页内容采集与本地资料整理工具",
 		Services: []application.Service{
-			application.NewService(&GreetService{}),
 			application.NewService(collectionService),
 		},
 		Assets: application.AssetOptions{
 			Handler: application.AssetFileServerFS(assets),
 		},
+		OnShutdown: collectionService.shutdown,
 		Mac: application.MacOptions{
 			ApplicationShouldTerminateAfterLastWindowClosed: true,
 		},

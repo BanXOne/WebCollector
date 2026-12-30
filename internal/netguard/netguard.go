@@ -59,8 +59,17 @@ func validateURL(ctx context.Context, rawURL string, resolver Resolver) error {
 		return fmt.Errorf("%w: local hostname %q", ErrUnsafeAddress, host)
 	}
 
+	proxy, err := proxyURL()
+	if err != nil {
+		return err
+	}
 	addresses, err := resolver.LookupIPAddr(ctx, host)
 	if err != nil || len(addresses) == 0 {
+		// With a proxy the proxy resolves the name, so a local DNS failure is
+		// not fatal. Single-label names are still treated as local.
+		if proxy != nil && strings.Contains(host, ".") {
+			return nil
+		}
 		if err == nil {
 			err = errors.New("DNS returned no addresses")
 		}
@@ -68,7 +77,7 @@ func validateURL(ctx context.Context, rawURL string, resolver Resolver) error {
 	}
 	for _, item := range addresses {
 		ip, ok := netip.AddrFromSlice(item.IP)
-		if !ok || !isPublic(ip) {
+		if !ok || !isAllowedResolved(ip) {
 			return fmt.Errorf("%w: host %q resolved to %s", ErrUnsafeAddress, host, item.IP)
 		}
 	}
@@ -111,7 +120,8 @@ func isPublic(ip netip.Addr) bool {
 }
 
 // NewHTTPClient creates a client that pins each connection to a validated public
-// DNS result, disables environment proxies, and validates every redirect target.
+// DNS result and validates every redirect target. System proxy variables are
+// ignored; a proxy is used only when ProxyEnv is set.
 func NewHTTPClient(timeout time.Duration) *http.Client {
 	if timeout <= 0 {
 		timeout = 30 * time.Second
@@ -140,7 +150,7 @@ func NewHTTPClient(timeout time.Duration) *http.Client {
 			var lastErr error
 			for _, item := range addresses {
 				ip, ok := netip.AddrFromSlice(item.IP)
-				if !ok || !isPublic(ip) {
+				if !ok || !isAllowedResolved(ip) {
 					return nil, fmt.Errorf("%w: host %q resolved to %s", ErrUnsafeAddress, host, item.IP)
 				}
 				conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
@@ -154,6 +164,13 @@ func NewHTTPClient(timeout time.Duration) *http.Client {
 			}
 			return nil, lastErr
 		},
+	}
+	if proxy, err := proxyURL(); err != nil {
+		transport.Proxy = func(*http.Request) (*url.URL, error) { return nil, err }
+	} else if proxy != nil {
+		// The dialer now connects to the user's proxy, which is often local.
+		transport.Proxy = http.ProxyURL(proxy)
+		transport.DialContext = dialer.DialContext
 	}
 	return &http.Client{
 		Transport: transport,

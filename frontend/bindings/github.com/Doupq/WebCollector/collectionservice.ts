@@ -8,7 +8,7 @@
 
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore: Unused imports
-import { Call as $Call, CancellablePromise as $CancellablePromise, Create as $Create } from "@wailsio/runtime";
+import { Call as $Call, CancellablePromise as $CancellablePromise } from "@wailsio/runtime";
 
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore: Unused imports
@@ -19,9 +19,7 @@ import * as $models from "./models.js";
  * completed or failed tasks are returned unchanged.
  */
 export function CancelCollectionTask(taskID: string): $CancellablePromise<$models.CollectionTaskInfo | null> {
-    return $Call.ByID(2614948210, taskID).then(($result: any) => {
-        return $$createType1($result);
-    });
+    return $Call.ByID(2614948210, taskID);
 }
 
 /**
@@ -33,13 +31,18 @@ export function ClearCollectionHistory(): $CancellablePromise<void> {
 }
 
 /**
+ * ClearLoginData closes the login browser and deletes its saved logins.
+ */
+export function ClearLoginData(): $CancellablePromise<void> {
+    return $Call.ByID(2588673807);
+}
+
+/**
  * Collect fetches a webpage, downloads its images/audio, and writes a portable
  * index.md + result.json bundle. outputRoot may be empty to use the default folder.
  */
 export function Collect(pageURL: string, outputRoot: string): $CancellablePromise<$models.CollectionResponse | null> {
-    return $Call.ByID(1527503473, pageURL, outputRoot).then(($result: any) => {
-        return $$createType3($result);
-    });
+    return $Call.ByID(1527503473, pageURL, outputRoot);
 }
 
 /**
@@ -54,9 +57,7 @@ export function DeleteCollectionTask(taskID: string): $CancellablePromise<void> 
  * GetCollectionTask returns the latest snapshot for a task.
  */
 export function GetCollectionTask(taskID: string): $CancellablePromise<$models.CollectionTaskInfo | null> {
-    return $Call.ByID(398572574, taskID).then(($result: any) => {
-        return $$createType1($result);
-    });
+    return $Call.ByID(398572574, taskID);
 }
 
 /**
@@ -69,10 +70,15 @@ export function GetDefaultOutputDir(): $CancellablePromise<string> {
 /**
  * ListCollectionTasks returns task history ordered newest first.
  */
-export function ListCollectionTasks(): $CancellablePromise<$models.CollectionTaskInfo[]> {
-    return $Call.ByID(3871729501).then(($result: any) => {
-        return $$createType4($result);
-    });
+export function ListCollectionTasks(): $CancellablePromise<$models.CollectionTaskInfo[] | null> {
+    return $Call.ByID(3871729501);
+}
+
+/**
+ * OpenLoginBrowser shows the page so the user can log in by hand.
+ */
+export function OpenLoginBrowser(pageURL: string): $CancellablePromise<void> {
+    return $Call.ByID(1621264418, pageURL);
 }
 
 /**
@@ -84,18 +90,47 @@ export function OpenPath(path: string): $CancellablePromise<void> {
 }
 
 /**
+ * PreviewCollection lists what a page contains without downloading anything.
+ */
+export function PreviewCollection(pageURL: string): $CancellablePromise<$models.CollectionPage | null> {
+    return $Call.ByID(81993911, pageURL);
+}
+
+/**
+ * PreviewCollectionWithLogin previews through the login browser.
+ */
+export function PreviewCollectionWithLogin(pageURL: string): $CancellablePromise<$models.CollectionPage | null> {
+    return $Call.ByID(2056268756, pageURL);
+}
+
+/**
  * StartCollection starts a collection in the background and immediately
  * returns its task ID and initial state.
  */
 export function StartCollection(pageURL: string, outputRoot: string): $CancellablePromise<$models.CollectionTaskInfo | null> {
-    return $Call.ByID(1293907391, pageURL, outputRoot).then(($result: any) => {
-        return $$createType1($result);
-    });
+    return $Call.ByID(1293907391, pageURL, outputRoot);
 }
 
-// Private type creation functions
-const $$createType0 = $models.CollectionTaskInfo.createFrom;
-const $$createType1 = $Create.Nullable($$createType0);
-const $$createType2 = $models.CollectionResponse.createFrom;
-const $$createType3 = $Create.Nullable($$createType2);
-const $$createType4 = $Create.Array($$createType0);
+/**
+ * StartCollectionSelected is StartCollection limited to the chosen resource
+ * URLs. An empty selection saves the page text without any media.
+ */
+export function StartCollectionSelected(pageURL: string, outputRoot: string, selected: string[] | null): $CancellablePromise<$models.CollectionTaskInfo | null> {
+    return $Call.ByID(2814298158, pageURL, outputRoot, selected);
+}
+
+/**
+ * StartCollectionWithLogin reads the page through the login browser
+ * and downloads only the selected resources.
+ */
+export function StartCollectionWithLogin(pageURL: string, outputRoot: string, selected: string[] | null): $CancellablePromise<$models.CollectionTaskInfo | null> {
+    return $Call.ByID(936319884, pageURL, outputRoot, selected);
+}
+
+/**
+ * StartCollectionWithLoginAll reads the page through the login browser
+ * and downloads every resource.
+ */
+export function StartCollectionWithLoginAll(pageURL: string, outputRoot: string): $CancellablePromise<$models.CollectionTaskInfo | null> {
+    return $Call.ByID(245666647, pageURL, outputRoot);
+}

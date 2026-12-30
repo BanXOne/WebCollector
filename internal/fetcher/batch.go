@@ -31,6 +31,9 @@ type BatchConfig struct {
 	Concurrency int
 	Retries     int
 	RetryDelay  time.Duration
+	// MaxResources and MaxTotalBytes bound one batch. Zero means the default.
+	MaxResources  int
+	MaxTotalBytes int64
 }
 
 // BatchStatus is the final state of one batch item.
@@ -85,7 +88,16 @@ type BatchDownloader struct {
 	concurrency int
 	retries     int
 	retryDelay  time.Duration
+
+	maxResources  int
+	maxTotalBytes int64
 }
+
+const (
+	defaultMaxResources  = 500
+	defaultMaxTotalBytes = 1 << 30
+	limitErrorKind       = "limit_exceeded"
+)
 
 // NewBatchDownloader creates a batch downloader. Defaults: 3 workers, 2 retries,
 // and a 500ms delay between retry attempts.
@@ -110,7 +122,15 @@ func NewBatchDownloader(downloader *Downloader, config BatchConfig) *BatchDownlo
 	if config.RetryDelay == 0 {
 		config.RetryDelay = 500 * time.Millisecond
 	}
+	if config.MaxResources <= 0 {
+		config.MaxResources = defaultMaxResources
+	}
+	if config.MaxTotalBytes <= 0 {
+		config.MaxTotalBytes = defaultMaxTotalBytes
+	}
 	return &BatchDownloader{
+		maxResources:  config.MaxResources,
+		maxTotalBytes: config.MaxTotalBytes,
 		downloader:  downloader,
 		concurrency: config.Concurrency,
 		retries:     config.Retries,
@@ -161,6 +181,12 @@ func (b *BatchDownloader) DownloadWithProgress(ctx context.Context, resources []
 			continue
 		}
 		seen[key] = i
+		if len(queued) >= b.maxResources {
+			result.Items[i].Status = BatchFailed
+			result.Items[i].Error = fmt.Sprintf("超过单次资源数量上限（%d 个）", b.maxResources)
+			result.Items[i].ErrorKind = limitErrorKind
+			continue
+		}
 		queued = append(queued, i)
 	}
 
@@ -187,8 +213,17 @@ func (b *BatchDownloader) DownloadWithProgress(ctx context.Context, resources []
 
 	// Duplicates are already terminal before workers start; report them now.
 	for _, item := range result.Items {
-		if item.Status == BatchSkipped {
+		if item.Status == BatchSkipped || item.Status == BatchFailed {
 			emitProgress(item)
+		}
+	}
+
+	var totalBytes int64 // guarded by resultMu
+	full := false        // guarded by resultMu
+	sizeLimitItem := func(resource Resource) BatchItemResult {
+		return BatchItemResult{
+			Resource: resource, Status: BatchFailed, ErrorKind: limitErrorKind,
+			Error: fmt.Sprintf("超过单次下载总大小上限（%d 字节）", b.maxTotalBytes),
 		}
 	}
 
@@ -201,8 +236,27 @@ func (b *BatchDownloader) DownloadWithProgress(ctx context.Context, resources []
 		go func() {
 			defer workers.Done()
 			for current := range jobs {
-				item := b.downloadOne(ctx, resources[current.index], imageDir, audioDir)
+				resource := resources[current.index]
 				resultMu.Lock()
+				stop := full
+				resultMu.Unlock()
+				var item BatchItemResult
+				if stop {
+					item = sizeLimitItem(resource)
+				} else {
+					item = b.downloadOne(ctx, resource, imageDir, audioDir)
+				}
+				resultMu.Lock()
+				if item.Status == BatchSucceeded && item.Download != nil {
+					if totalBytes+item.Download.Size > b.maxTotalBytes {
+						full = true
+						if err := os.Remove(item.Download.Path); err == nil {
+							item = sizeLimitItem(resource)
+						}
+					} else {
+						totalBytes += item.Download.Size
+					}
+				}
 				result.Items[current.index] = item
 				emitProgress(item)
 				resultMu.Unlock()

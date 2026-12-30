@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Doupq/WebCollector/internal/browser"
 	"github.com/Doupq/WebCollector/internal/fetcher"
 	"github.com/Doupq/WebCollector/internal/netguard"
 	"github.com/Doupq/WebCollector/internal/parser"
@@ -59,12 +60,23 @@ type Config struct {
 	// HTTPClient overrides the public-network-only page client. Callers
 	// supplying a custom client are responsible for equivalent SSRF protection.
 	HTTPClient *http.Client
+	// Browser is required for requests with UseBrowser.
+	Browser Renderer
+}
+
+// Renderer loads a page in a real browser.
+type Renderer interface {
+	Render(ctx context.Context, rawURL string, maxBytes int64) (*browser.Page, error)
 }
 
 // CollectRequest describes one webpage collection task.
 type CollectRequest struct {
 	URL       string `json:"url"`
 	OutputDir string `json:"outputDir"`
+	// Selected limits downloads to these resource URLs; nil downloads all.
+	Selected []string `json:"selected,omitempty"`
+	// UseBrowser reads the page with the login browser instead of plain HTTP.
+	UseBrowser bool `json:"useBrowser,omitempty"`
 }
 
 // PageDiagnostics records the webpage request and parsing outcome.
@@ -123,6 +135,9 @@ type Collector struct {
 	userAgent    string
 	batch        *fetcher.BatchDownloader
 	secure       bool
+	renderer     Renderer
+	download     fetcher.Config
+	batchConfig  fetcher.BatchConfig
 }
 
 // New creates a collector with safe defaults for page fetching and resource downloads.
@@ -156,6 +171,9 @@ func New(config Config) *Collector {
 		userAgent:    userAgent,
 		batch:        fetcher.NewBatchDownloader(fetcher.New(downloadConfig), config.Batch),
 		secure:       secure,
+		renderer:     config.Browser,
+		download:     downloadConfig,
+		batchConfig:  config.Batch,
 	}
 }
 
@@ -178,17 +196,9 @@ func (c *Collector) CollectWithProgress(ctx context.Context, request CollectRequ
 		}
 	}
 
-	pageURL, err := validatePageURL(request.URL)
-	if err == nil && c.secure {
-		err = fmt.Errorf("%w: %w", ErrInvalidPageURL, netguard.ValidateURL(ctx, pageURL))
-	}
+	pageURL, err := c.checkPageURL(ctx, request.URL)
 	if err != nil {
-		return nil, &PageCollectionError{
-			Diagnostics: PageDiagnostics{
-				URL: request.URL, Stage: "validation", Error: err.Error(), ErrorKind: "invalid_url",
-			},
-			Err: err,
-		}
+		return nil, err
 	}
 	if strings.TrimSpace(request.OutputDir) == "" {
 		return nil, errors.New("output directory is empty")
@@ -202,27 +212,10 @@ func (c *Collector) CollectWithProgress(ctx context.Context, request CollectRequ
 	audioDir := filepath.Join(outputDir, "audio")
 
 	startedAt := time.Now()
-	emit(ProgressEvent{Stage: "page_fetch", Message: "正在获取网页"})
-	html, finalURL, pageDiagnostics, err := c.fetchPage(ctx, pageURL)
+	page, finalURL, pageDiagnostics, jar, err := c.loadPage(ctx, pageURL, request.UseBrowser, emit)
 	if err != nil {
-		emit(ProgressEvent{Stage: "page_fetch", Message: "网页获取失败", Failed: 1})
-		return nil, &PageCollectionError{Diagnostics: *pageDiagnostics, Err: err}
+		return nil, err
 	}
-	emit(ProgressEvent{Stage: "page_fetch", Message: "网页获取完成", Completed: 1, Total: 1, Succeeded: 1})
-
-	emit(ProgressEvent{Stage: "page_parse", Message: "正在解析网页"})
-	parseStartedAt := time.Now()
-	page, err := parser.ParseHTML(html, finalURL)
-	pageDiagnostics.ParseDurationMs = time.Since(parseStartedAt).Milliseconds()
-	if err != nil {
-		emit(ProgressEvent{Stage: "page_parse", Message: "网页解析失败", Failed: 1})
-		pageDiagnostics.Stage = "page_parse"
-		pageDiagnostics.Error = err.Error()
-		pageDiagnostics.ErrorKind = "parse_error"
-		return nil, &PageCollectionError{Diagnostics: *pageDiagnostics, Err: fmt.Errorf("parse webpage: %w", err)}
-	}
-	pageDiagnostics.Stage = "completed"
-	emit(ProgressEvent{Stage: "page_parse", Message: "网页解析完成", Completed: 1, Total: 1, Succeeded: 1})
 
 	if err := os.MkdirAll(outputDir, 0o755); err != nil {
 		return nil, fmt.Errorf("create collection directory %q: %w", outputDir, err)
@@ -255,8 +248,17 @@ func (c *Collector) CollectWithProgress(ctx context.Context, request CollectRequ
 		resources = append(resources, fetcher.Resource{URL: resourceURL, Type: fetcher.ResourceAudio})
 	}
 
+	resources = filterResources(resources, request.Selected)
+
 	emit(ProgressEvent{Stage: "resource_download", Message: "开始下载图片和音频", Total: len(resources)})
-	downloads := c.batch.DownloadWithProgress(ctx, resources, imageDir, audioDir, func(progress fetcher.BatchProgress) {
+	batch := c.batch
+	if jar != nil {
+		// A batch of its own so the cookies are used for this collection only.
+		config := c.download
+		config.Jar = jar
+		batch = fetcher.NewBatchDownloader(fetcher.New(config), c.batchConfig)
+	}
+	downloads := batch.DownloadWithProgress(ctx, resources, imageDir, audioDir, func(progress fetcher.BatchProgress) {
 		emit(ProgressEvent{
 			Stage:          "resource_download",
 			Message:        "资源下载进度更新",
@@ -297,6 +299,120 @@ func (c *Collector) CollectWithProgress(ctx context.Context, request CollectRequ
 		FinishedAt: finishedAt,
 		Quality:    quality,
 	}, nil
+}
+
+// checkPageURL validates a page URL before any request is made.
+func (c *Collector) checkPageURL(ctx context.Context, rawURL string) (string, error) {
+	pageURL, err := validatePageURL(rawURL)
+	if err == nil && c.secure {
+		if unsafeErr := netguard.ValidateURL(ctx, pageURL); unsafeErr != nil {
+			err = fmt.Errorf("%w: %w", ErrInvalidPageURL, unsafeErr)
+		}
+	}
+	if err != nil {
+		return "", &PageCollectionError{
+			Diagnostics: PageDiagnostics{
+				URL: rawURL, Stage: "validation", Error: err.Error(), ErrorKind: "invalid_url",
+			},
+			Err: err,
+		}
+	}
+	return pageURL, nil
+}
+
+// loadPage fetches and parses an already validated page URL.
+func (c *Collector) loadPage(ctx context.Context, pageURL string, useBrowser bool, emit ProgressFunc) (*parser.PageData, string, *PageDiagnostics, http.CookieJar, error) {
+	emit(ProgressEvent{Stage: "page_fetch", Message: "正在获取网页"})
+	var (
+		html, finalURL  string
+		pageDiagnostics *PageDiagnostics
+		jar             http.CookieJar
+		err             error
+	)
+	if useBrowser {
+		html, finalURL, pageDiagnostics, jar, err = c.renderPage(ctx, pageURL)
+	} else {
+		html, finalURL, pageDiagnostics, err = c.fetchPage(ctx, pageURL)
+	}
+	if err != nil {
+		emit(ProgressEvent{Stage: "page_fetch", Message: "网页获取失败", Failed: 1})
+		return nil, "", nil, nil, &PageCollectionError{Diagnostics: *pageDiagnostics, Err: err}
+	}
+	emit(ProgressEvent{Stage: "page_fetch", Message: "网页获取完成", Completed: 1, Total: 1, Succeeded: 1})
+
+	emit(ProgressEvent{Stage: "page_parse", Message: "正在解析网页"})
+	parseStartedAt := time.Now()
+	page, err := parser.ParseHTML(html, finalURL)
+	pageDiagnostics.ParseDurationMs = time.Since(parseStartedAt).Milliseconds()
+	if err != nil {
+		emit(ProgressEvent{Stage: "page_parse", Message: "网页解析失败", Failed: 1})
+		pageDiagnostics.Stage = "page_parse"
+		pageDiagnostics.Error = err.Error()
+		pageDiagnostics.ErrorKind = "parse_error"
+		return nil, "", nil, nil, &PageCollectionError{Diagnostics: *pageDiagnostics, Err: fmt.Errorf("parse webpage: %w", err)}
+	}
+	pageDiagnostics.Stage = "completed"
+	emit(ProgressEvent{Stage: "page_parse", Message: "网页解析完成", Completed: 1, Total: 1, Succeeded: 1})
+	return page, finalURL, pageDiagnostics, jar, nil
+}
+
+// renderPage is the browser counterpart of fetchPage.
+func (c *Collector) renderPage(ctx context.Context, pageURL string) (string, string, *PageDiagnostics, http.CookieJar, error) {
+	started := time.Now()
+	diagnostics := &PageDiagnostics{URL: pageURL, Stage: "page_fetch"}
+	var page *browser.Page
+	err := errors.New("browser reading is not configured")
+	if c.renderer != nil {
+		page, err = c.renderer.Render(ctx, pageURL, c.maxPageBytes)
+	}
+	diagnostics.DurationMs = time.Since(started).Milliseconds()
+	if err == nil {
+		diagnostics.FinalURL = page.FinalURL
+		diagnostics.HTTPStatusCode = page.Status
+		diagnostics.SizeBytes = int64(len(page.HTML))
+		diagnostics.ContentType = "text/html (browser)"
+		if page.Status >= http.StatusBadRequest {
+			err = &PageHTTPError{StatusCode: page.Status, Status: http.StatusText(page.Status)}
+		}
+	}
+	if err != nil {
+		diagnostics.Error = err.Error()
+		diagnostics.ErrorKind = "network_error"
+		return "", "", diagnostics, nil, err
+	}
+	return page.HTML, page.FinalURL, diagnostics, page.Cookies, nil
+}
+
+// Preview fetches and parses a page without downloading or writing anything.
+func (c *Collector) Preview(ctx context.Context, rawURL string, useBrowser bool) (*parser.PageData, error) {
+	if c == nil || c.client == nil {
+		return nil, errors.New("collector is not initialized")
+	}
+	pageURL, err := c.checkPageURL(ctx, rawURL)
+	if err != nil {
+		return nil, err
+	}
+	page, _, _, _, err := c.loadPage(ctx, pageURL, useBrowser, func(ProgressEvent) {})
+	return page, err
+}
+
+// filterResources keeps the selected URLs. A nil selection keeps everything;
+// an empty one keeps nothing.
+func filterResources(resources []fetcher.Resource, selected []string) []fetcher.Resource {
+	if selected == nil {
+		return resources
+	}
+	wanted := make(map[string]bool, len(selected))
+	for _, url := range selected {
+		wanted[url] = true
+	}
+	kept := resources[:0]
+	for _, resource := range resources {
+		if wanted[resource.URL] {
+			kept = append(kept, resource)
+		}
+	}
+	return kept
 }
 
 // ensureDirectoryWithinRoot rejects symlinks and Windows junctions that redirect
@@ -403,7 +519,12 @@ func (c *Collector) fetchPage(ctx context.Context, rawURL string) (html, finalUR
 		err = fmt.Errorf("%w: limit is %d bytes", ErrPageTooLarge, c.maxPageBytes)
 		return "", finalURL, diagnostics, err
 	}
-	return string(body), finalURL, diagnostics, nil
+	html, decodeErr := decodeHTML(body, diagnostics.ContentType)
+	if decodeErr != nil {
+		err = fmt.Errorf("decode webpage: %w", decodeErr)
+		return "", finalURL, diagnostics, err
+	}
+	return html, finalURL, diagnostics, nil
 }
 
 func classifyPageError(err error) string {

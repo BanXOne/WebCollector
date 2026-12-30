@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Doupq/WebCollector/internal/browser"
 	"github.com/Doupq/WebCollector/internal/collector"
 	"github.com/Doupq/WebCollector/internal/exporter"
 	"github.com/Doupq/WebCollector/internal/fetcher"
@@ -68,11 +69,19 @@ type CollectionService struct {
 	historyPath     string
 	progressMu      sync.RWMutex
 	progressEmitter func(CollectionProgressEvent)
+	browser         *browser.Session
 }
 
 // NewCollectionService creates the desktop collection service with default settings.
 func NewCollectionService() *CollectionService {
-	service := newCollectionService(collector.Config{})
+	var session *browser.Session
+	config := collector.Config{}
+	if configDir, err := os.UserConfigDir(); err == nil {
+		session = browser.NewSession(filepath.Join(configDir, "WebCollector", "browser-profile"))
+		config.Browser = session
+	}
+	service := newCollectionService(config)
+	service.browser = session
 	if outputRoot, err := service.GetDefaultOutputDir(); err == nil {
 		if err := cleanupStaleStagingDirectories(outputRoot, time.Now(), collectionStagingMaxAge); err != nil {
 			log.Printf("WebCollector: clean stale staging directories: %v", err)
@@ -141,15 +150,62 @@ func (s *CollectionService) OpenPath(path string) error {
 	return nil
 }
 
+// PreviewCollection lists what a page contains without downloading anything.
+func (s *CollectionService) PreviewCollection(pageURL string) (*CollectionPage, error) {
+	return s.preview(pageURL, false)
+}
+
+// PreviewCollectionWithLogin previews through the login browser.
+func (s *CollectionService) PreviewCollectionWithLogin(pageURL string) (*CollectionPage, error) {
+	return s.preview(pageURL, true)
+}
+
+// OpenLoginBrowser shows the page so the user can log in by hand.
+func (s *CollectionService) OpenLoginBrowser(pageURL string) error {
+	if s == nil || s.browser == nil {
+		return errors.New("login browser is not available")
+	}
+	return s.browser.OpenLogin(context.Background(), strings.TrimSpace(pageURL))
+}
+
+// ClearLoginData closes the login browser and deletes its saved logins.
+func (s *CollectionService) ClearLoginData() error {
+	if s == nil || s.browser == nil {
+		return errors.New("login browser is not available")
+	}
+	return s.browser.Clear()
+}
+
+// shutdown closes the login browser when the application exits.
+func (s *CollectionService) shutdown() {
+	if s.browser != nil {
+		s.browser.Close()
+	}
+}
+
+func (s *CollectionService) preview(pageURL string, useBrowser bool) (*CollectionPage, error) {
+	if s == nil || s.collector == nil {
+		return nil, errors.New("collection service is not initialized")
+	}
+	page, err := s.collector.Preview(context.Background(), strings.TrimSpace(pageURL), useBrowser)
+	if err != nil {
+		return nil, err
+	}
+	return &CollectionPage{
+		URL: page.URL, Title: page.Title, Description: page.Description,
+		Images: page.Images, Audios: page.Audios,
+	}, nil
+}
+
 // Collect fetches a webpage, downloads its images/audio, and writes a portable
 // index.md + result.json bundle. outputRoot may be empty to use the default folder.
 func (s *CollectionService) Collect(pageURL, outputRoot string) (*CollectionResponse, error) {
-	return s.collectContext(context.Background(), pageURL, outputRoot)
+	return s.collectContext(context.Background(), pageURL, outputRoot, nil)
 }
 
 // collectContext is the context-aware implementation shared by synchronous and
 // asynchronous collection entry points.
-func (s *CollectionService) collectContext(ctx context.Context, pageURL, outputRoot string) (*CollectionResponse, error) {
+func (s *CollectionService) collectContext(ctx context.Context, pageURL, outputRoot string, selected []string) (*CollectionResponse, error) {
 	if s == nil || s.collector == nil {
 		return nil, errors.New("collection service is not initialized")
 	}
@@ -205,6 +261,9 @@ func (s *CollectionService) collectContext(ctx context.Context, pageURL, outputR
 	result, err := s.collector.CollectWithProgress(ctx, collector.CollectRequest{
 		URL:       pageURL,
 		OutputDir: stagingDir,
+		Selected:  selected,
+
+		UseBrowser: ctx.Value(useBrowserKey{}) != nil,
 	}, func(progress collector.ProgressEvent) {
 		// Refresh the staging directory heartbeat so another application
 		// instance's age-based startup cleanup cannot mistake active work for

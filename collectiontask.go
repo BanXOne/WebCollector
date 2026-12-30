@@ -44,6 +44,36 @@ type collectionTask struct {
 // StartCollection starts a collection in the background and immediately
 // returns its task ID and initial state.
 func (s *CollectionService) StartCollection(pageURL, outputRoot string) (*CollectionTaskInfo, error) {
+	return s.startTask(pageURL, outputRoot, nil, false)
+}
+
+// StartCollectionWithLoginAll reads the page through the login browser
+// and downloads every resource.
+func (s *CollectionService) StartCollectionWithLoginAll(pageURL, outputRoot string) (*CollectionTaskInfo, error) {
+	return s.startTask(pageURL, outputRoot, nil, true)
+}
+
+// StartCollectionWithLogin reads the page through the login browser
+// and downloads only the selected resources.
+func (s *CollectionService) StartCollectionWithLogin(pageURL, outputRoot string, selected []string) (*CollectionTaskInfo, error) {
+	if selected == nil {
+		selected = []string{}
+	}
+	return s.startTask(pageURL, outputRoot, selected, true)
+}
+
+type useBrowserKey struct{}
+
+// StartCollectionSelected is StartCollection limited to the chosen resource
+// URLs. An empty selection saves the page text without any media.
+func (s *CollectionService) StartCollectionSelected(pageURL, outputRoot string, selected []string) (*CollectionTaskInfo, error) {
+	if selected == nil {
+		selected = []string{}
+	}
+	return s.startTask(pageURL, outputRoot, selected, false)
+}
+
+func (s *CollectionService) startTask(pageURL, outputRoot string, selected []string, useBrowser bool) (*CollectionTaskInfo, error) {
 	if s == nil || s.collector == nil {
 		return nil, errors.New("collection service is not initialized")
 	}
@@ -57,6 +87,9 @@ func (s *CollectionService) StartCollection(pageURL, outputRoot string) (*Collec
 		return nil, fmt.Errorf("create collection task ID: %w", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	if useBrowser {
+		ctx = context.WithValue(ctx, useBrowserKey{}, true)
+	}
 	task := &collectionTask{
 		info: CollectionTaskInfo{
 			ID:        id,
@@ -87,7 +120,7 @@ func (s *CollectionService) StartCollection(pageURL, outputRoot string) (*Collec
 	s.tasksMu.Unlock()
 
 	s.emitTaskStatus(info)
-	go s.runCollectionTask(ctx, task, outputRoot)
+	go s.runCollectionTask(ctx, task, outputRoot, selected)
 	return &info, nil
 }
 
@@ -127,7 +160,7 @@ func (s *CollectionService) CancelCollectionTask(taskID string) (*CollectionTask
 	return &info, nil
 }
 
-func (s *CollectionService) runCollectionTask(parentCtx context.Context, task *collectionTask, outputRoot string) {
+func (s *CollectionService) runCollectionTask(parentCtx context.Context, task *collectionTask, outputRoot string, selected []string) {
 	ctx := context.WithValue(parentCtx, collectionTaskContextKey{}, task.info.ID)
 	s.tasksMu.Lock()
 	task.info.Status = CollectionTaskRunning
@@ -140,7 +173,7 @@ func (s *CollectionService) runCollectionTask(parentCtx context.Context, task *c
 	s.tasksMu.Unlock()
 	s.emitTaskStatus(info)
 
-	result, err := s.collectContext(ctx, pageURL, outputRoot)
+	result, err := s.collectContext(ctx, pageURL, outputRoot, selected)
 	var pageDiagnostics *collector.PageDiagnostics
 	var pageErr *collector.PageCollectionError
 	if errors.As(err, &pageErr) {

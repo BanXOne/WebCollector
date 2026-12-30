@@ -50,9 +50,10 @@ type Session struct {
 	// Validate is applied to every request made while rendering.
 	Validate func(context.Context, string) error
 
-	mu      sync.Mutex
-	ctx     context.Context
-	cancels []context.CancelFunc
+	mu        sync.Mutex
+	ctx       context.Context
+	loginTab  context.Context
+	cancels   []context.CancelFunc
 }
 
 // NewSession returns a visible browser session stored under profileDir.
@@ -145,6 +146,9 @@ func (s *Session) OpenLogin(ctx context.Context, rawURL string) error {
 		cancelTab()
 		return fmt.Errorf("打开登录页面失败: %w", err)
 	}
+	s.mu.Lock()
+	s.loginTab = tab
+	s.mu.Unlock()
 	return nil
 }
 
@@ -262,7 +266,7 @@ func (s *Session) closeLocked() {
 	for _, cancel := range s.cancels {
 		cancel()
 	}
-	s.ctx, s.cancels = nil, nil
+	s.ctx, s.loginTab, s.cancels = nil, nil, nil
 }
 
 // Close shuts the browser down.

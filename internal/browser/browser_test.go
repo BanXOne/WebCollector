@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/chromedp/cdproto/network"
 	"github.com/chromedp/chromedp"
@@ -98,6 +99,7 @@ func TestBlockingAndPersistence(t *testing.T) {
 		switch r.URL.Path {
 		case "/login":
 			http.SetCookie(w, &http.Cookie{Name: "keep", Value: "1", Path: "/", MaxAge: 3600})
+			_, _ = w.Write([]byte(`<body><img src="/blocked"><p>login</p></body>`))
 		case "/blocked":
 			blockedHits.Add(1)
 		default:
@@ -117,6 +119,10 @@ func TestBlockingAndPersistence(t *testing.T) {
 	ctx := context.Background()
 	if err := session.OpenLogin(ctx, server.URL+"/login"); err != nil {
 		t.Fatal(err)
+	}
+	time.Sleep(150 * time.Millisecond)
+	if blockedHits.Load() != 0 {
+		t.Fatalf("interactive login tab sent a blocked request %d times", blockedHits.Load())
 	}
 	session.Close()
 	page, err := session.Render(ctx, server.URL+"/", 1<<20)

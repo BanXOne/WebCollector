@@ -261,7 +261,7 @@ async function retryHistoryTask(info: CollectionTaskInfo) {
         title: info.result?.page.title ?? '',
         items: info.selected.map((url) => ({
           url,
-          type: info.result?.page.audios?.includes(url) || /\\.(mp3|wav|ogg|flac|m4a)(?:$|[?#])/i.test(url)
+          type: info.result?.page.audios?.includes(url) || /\.(mp3|wav|ogg|flac|m4a)(?:$|[?#])/i.test(url)
             ? 'audio'
             : 'image',
         })),

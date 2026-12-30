@@ -255,7 +255,7 @@ async function retryHistoryTask(info: CollectionTaskInfo) {
   pageURL.value = info.url;
   useLogin.value = info.useBrowser;
   selected.value = [...(info.selected ?? [])];
-  preview.value = info.selected !== null
+  preview.value = info.selected != null
     ? {
         url: info.url,
         title: info.result?.page.title ?? '',

@@ -253,6 +253,15 @@ function formatTaskDate(value: string) {
 async function retryHistoryTask(info: CollectionTaskInfo) {
   if (isBusy.value) return;
   pageURL.value = info.url;
+  useLogin.value = info.useBrowser;
+  selected.value = [...(info.selected ?? [])];
+  preview.value = info.selected !== null
+    ? {
+        url: info.url,
+        title: info.result?.page.title ?? '',
+        items: info.selected.map((url) => ({ url, type: 'image' })),
+      }
+    : null;
   await startCollection();
 }
 

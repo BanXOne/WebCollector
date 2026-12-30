@@ -49,6 +49,10 @@ const showThumbnails = ref(false);
 const isPreviewing = ref(false);
 const useLogin = ref(false);
 const loginNotice = ref('');
+const snapshotBusy = ref(false);
+const snapshotSequence = ref(1);
+const snapshotInfo = ref<{ url: string; title: string; htmlPath: string; capturedAt: string } | null>(null);
+const snapshotError = ref('');
 const historyQuery = ref('');
 const historyStatus = ref('');
 const filteredHistory = computed(() => {
@@ -384,6 +388,27 @@ async function openLoginBrowser() {
   }
 }
 
+async function saveCurrentDOMSnapshot() {
+  if (isBusy.value || snapshotBusy.value) return;
+  const directory = outputRoot.value.trim();
+  if (!directory) {
+    snapshotError.value = '请先设置快照保存目录。';
+    return;
+  }
+  snapshotBusy.value = true;
+  snapshotError.value = '';
+  try {
+    const info = await CollectionService.SaveCurrentDOMSnapshot(directory, snapshotSequence.value);
+    if (!info) throw new Error('后端没有返回页面快照信息。');
+    snapshotInfo.value = info;
+    snapshotSequence.value += 1;
+  } catch (error) {
+    snapshotError.value = error instanceof Error ? error.message : String(error);
+  } finally {
+    snapshotBusy.value = false;
+  }
+}
+
 async function clearLoginData() {
   if (isBusy.value) return;
   try {
@@ -592,6 +617,24 @@ onUnmounted(() => {
             </button>
           </div>
           <p v-if="loginNotice" class="field-hint">{{ loginNotice }}</p>
+          <div class="snapshot-tools">
+            <button
+              class="cancel-button"
+              type="button"
+              :disabled="isBusy || snapshotBusy || !useLogin"
+              @click="saveCurrentDOMSnapshot"
+            >
+              {{ snapshotBusy ? '正在保存页面…' : '保存当前页面快照' }}
+            </button>
+            <span class="field-hint">仅读取当前登录浏览器页面，不会点击页面控件。</span>
+          </div>
+          <p v-if="snapshotError" class="error-message">{{ snapshotError }}</p>
+          <div v-if="snapshotInfo" class="snapshot-result">
+            <strong>页面快照已保存</strong>
+            <span>{{ snapshotInfo.title || '未命名页面' }}</span>
+            <code>{{ snapshotInfo.htmlPath }}</code>
+            <button class="text-button" type="button" @click="openPath(snapshotInfo.htmlPath)">打开 HTML</button>
+          </div>
           <div class="form-actions">
             <button class="primary-button" type="submit" :disabled="isBusy">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m8 5 11 7-11 7z"></path></svg>
